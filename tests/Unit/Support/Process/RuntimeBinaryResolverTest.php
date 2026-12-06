@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Capell\Core\Support\Process\RuntimeBinaryResolver;
 use Symfony\Component\Process\ExecutableFinder;
+use Symfony\Component\Process\Process;
 
 beforeEach(function (): void {
     config()->set('capell.process.php_binary');
@@ -218,4 +219,74 @@ it('falls back past a configured path that does not exist, and says so', functio
         @unlink($onPath);
         @rmdir($pathDirectory);
     }
+});
+
+it('treats a candidate outside open_basedir as missing instead of failing the request', function (): void {
+    // Under PHP-FPM, PHP_BINARY is the FPM binary (for example /usr/sbin/php-fpm8.4). On a host whose open_basedir
+    // excludes it, probing it raises a warning that Laravel turns into an exception, which took down the
+    // Marketplace browser. The child process runs with open_basedir limited to this checkout and the temp directory,
+    // so its own PHP_BINARY is outside, exactly like the FPM binary on such a host.
+    $root = (string) realpath(__DIR__ . '/../../../../../..');
+    $temp = (string) realpath(sys_get_temp_dir());
+    $script = runtimeBinaryResolverFixture('open-basedir-probe.php', executable: false);
+    file_put_contents($script, <<<'PHP'
+        <?php
+
+        declare(strict_types=1);
+
+        require $argv[1] . '/vendor/autoload.php';
+
+        use Capell\Core\Support\Process\RuntimeBinaryResolver;
+        use Illuminate\Config\Repository;
+        use Illuminate\Container\Container;
+        use Symfony\Component\Process\ExecutableFinder;
+
+        $container = new Container;
+        Container::setInstance($container);
+        $container->instance('config', new Repository([]));
+
+        // As Laravel's HandleExceptions does: every warning becomes an exception, and a deprecation is only logged,
+        // so a vendor deprecation on a newer runtime does not fail the probe.
+        set_error_handler(static function (int $level, string $message, string $file = '', int $line = 0): bool {
+            if (in_array($level, [E_DEPRECATED, E_USER_DEPRECATED], true)) {
+                return true;
+            }
+
+            throw new ErrorException($message, 0, $level, $file, $line);
+        });
+
+        $finder = new class extends ExecutableFinder
+        {
+            public function find(string $name, ?string $default = null, array $extraDirs = []): ?string
+            {
+                return null;
+            }
+        };
+
+        echo json_encode(new RuntimeBinaryResolver($finder)->phpOrNull());
+        PHP);
+
+    // Hermetic child: every inherited variable is cleared (false unsets it in Symfony Process) except PATH, so the
+    // result cannot depend on the caller's environment. The release lane runs with no AI-agent variables, and then
+    // laravel/pao's autoload-time agent detection (a dev dependency, not shipped to production) probes /opt/.devin,
+    // outside this open_basedir, and warns before the error handler below is installed; agent sessions skipped
+    // that probe, so the test passed on every PR and failed release-20261206-3. display_errors and log_errors are
+    // off so such an autoload-time vendor warning cannot reach the output; a warning from the resolver itself still
+    // becomes an exception through the handler, exits non-zero and leaves no 'null', so the assertion still holds.
+    $environment = array_map(static fn (): bool => false, getenv());
+    $environment['PATH'] = (string) getenv('PATH');
+    // Windows cannot start a process without SystemRoot (the manually run Windows Marketplace workflow runs this file).
+    if (getenv('SystemRoot') !== false) {
+        $environment['SystemRoot'] = (string) getenv('SystemRoot');
+    }
+
+    $process = new Process(
+        [PHP_BINARY, '-d', 'open_basedir=' . $root . PATH_SEPARATOR . $temp, '-d', 'display_errors=0', '-d', 'log_errors=0', $script, $root],
+        env: $environment,
+    );
+    $process->run();
+
+    expect(str_starts_with((string) realpath(PHP_BINARY), $root . DIRECTORY_SEPARATOR))->toBeFalse()
+        ->and($process->getErrorOutput() . $process->getOutput())->toBe('null')
+        ->and($process->getExitCode())->toBe(0);
 });
