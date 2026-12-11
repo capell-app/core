@@ -8,6 +8,7 @@ use BackedEnum;
 use Capell\Core\Actions\BladeComponentFacadeResolver;
 use Capell\Core\Actions\ConfigureMailMarkdownComponentsAction;
 use Capell\Core\Actions\ConfigureMailMarkdownLogoAction;
+use Capell\Core\Actions\Diagnostics\DispatchQueueHeartbeatsAction;
 use Capell\Core\Actions\HostMonitor\ApplyDeferrableTasksAction;
 use Capell\Core\Actions\HostMonitor\CatchUpDeferredTasksAction;
 use Capell\Core\Actions\HostMonitor\PruneHostLoadRollupsAction;
@@ -67,6 +68,7 @@ use Capell\Core\Console\Commands\PurgeSoftDeletedMediaCommand;
 use Capell\Core\Console\Commands\ReconcilePublicReadProjectionsCommand;
 use Capell\Core\Console\Commands\ReconcileSitePublicationMilestonesCommand;
 use Capell\Core\Console\Commands\ReleaseExtensionQuarantineCommand;
+use Capell\Core\Console\Commands\RepairLinkedVideoMediaCommand;
 use Capell\Core\Console\Commands\ReplayInboundWebhookEventCommand;
 use Capell\Core\Console\Commands\RestoreBackupCommand;
 use Capell\Core\Console\Commands\RollbackCommand;
@@ -96,6 +98,7 @@ use Capell\Core\Contracts\Marketplace\ExtensionEntitlements;
 use Capell\Core\Contracts\Media\MediaUploadConfigurationFactory;
 use Capell\Core\Contracts\Media\MediaUploadMetadataResolver;
 use Capell\Core\Contracts\Metrics\MetricScopeAuthorizer;
+use Capell\Core\Contracts\Permissions\RoleTemplatePermissions;
 use Capell\Core\Contracts\Permissions\UserAccess;
 use Capell\Core\Contracts\Privacy\ConsentDecisionLookup;
 use Capell\Core\Contracts\Privacy\ConsentDecisionProvider;
@@ -116,6 +119,7 @@ use Capell\Core\Data\Runtime\RuntimeRoleSelectionData;
 use Capell\Core\Enums\AssetComponentEnum;
 use Capell\Core\Enums\AssetEnum;
 use Capell\Core\Enums\ComponentTypeEnum;
+use Capell\Core\Enums\Install\InstallMode;
 use Capell\Core\Enums\LivewirePageComponentEnum;
 use Capell\Core\Enums\RenderableTypeEnum;
 use Capell\Core\Events\DatabaseSchemaChanged;
@@ -135,9 +139,11 @@ use Capell\Core\Listeners\FailHealthRouteWhenPackageCacheIsStale;
 use Capell\Core\Listeners\PageTranslationCreatingListener;
 use Capell\Core\Listeners\PageTranslationDeletedListener;
 use Capell\Core\Listeners\PageTranslationSavedListener;
+use Capell\Core\Listeners\PageTranslationSavingListener;
 use Capell\Core\Listeners\RebuildContentGraphOnPageRollbackSubscriber;
 use Capell\Core\Listeners\RebuildPackageCacheAfterPackageDiscovery;
 use Capell\Core\Listeners\RecordFirstSignIn;
+use Capell\Core\Listeners\RecordLastSignIn;
 use Capell\Core\Listeners\RecordSitePublishedOnHomePagePublication;
 use Capell\Core\Listeners\RecordSitePublishedOnHomePageSave;
 use Capell\Core\Listeners\ReindexPropertyReferencesOnCascadeListener;
@@ -163,6 +169,7 @@ use Capell\Core\Models\Page;
 use Capell\Core\Models\PageRoleRestriction;
 use Capell\Core\Models\PageUrl;
 use Capell\Core\Models\PropertyDefinition;
+use Capell\Core\Models\RedirectHitDay;
 use Capell\Core\Models\Site;
 use Capell\Core\Models\SiteDomain;
 use Capell\Core\Models\Theme;
@@ -206,6 +213,7 @@ use Capell\Core\Support\Database\Platforms\MySqlDatabasePlatform;
 use Capell\Core\Support\Database\Platforms\PostgresDatabasePlatform;
 use Capell\Core\Support\Database\Platforms\SqliteDatabasePlatform;
 use Capell\Core\Support\Database\RuntimeSchemaState;
+use Capell\Core\Support\Diagnostics\QueueHeartbeat;
 use Capell\Core\Support\Diagnostics\SchedulerHeartbeat;
 use Capell\Core\Support\Extensions\Deprecations;
 use Capell\Core\Support\Extensions\ExtensionContributionReceiptRegistry;
@@ -222,7 +230,7 @@ use Capell\Core\Support\HostMonitor\LocalServerSettingsReader;
 use Capell\Core\Support\HostMonitor\SchedulerRunRecorder;
 use Capell\Core\Support\Http\ProcessHostAddressResolver;
 use Capell\Core\Support\Install\InstallPatchRegistry;
-use Capell\Core\Support\Install\InstallProfileRepository;
+use Capell\Core\Support\Install\Patches\CoreInstallPatches;
 use Capell\Core\Support\Install\UnavailableAdminPanelUrlResolver;
 use Capell\Core\Support\Links\LinkableContentRegistry;
 use Capell\Core\Support\Links\PageLinkableContentProvider;
@@ -263,7 +271,10 @@ use Capell\Core\Support\Packages\AbstractPackageServiceProvider;
 use Capell\Core\Support\Packages\ExtensionQuarantineGate;
 use Capell\Core\Support\Packages\InstalledRuntimeLifecycle;
 use Capell\Core\Support\Packages\PackageSurfaceRegistrar;
+use Capell\Core\Support\Permissions\EmbeddedAbilityGate;
+use Capell\Core\Support\Permissions\EmbeddedUserAccess;
 use Capell\Core\Support\Permissions\GlobalAdminRequestState;
+use Capell\Core\Support\Permissions\NoRoleTemplatePermissions;
 use Capell\Core\Support\Permissions\TraitUserAccess;
 use Capell\Core\Support\Plugins\PluginPackagesFetcher;
 use Capell\Core\Support\Presentation\PresentationPresetRegistry;
@@ -298,7 +309,6 @@ use Capell\Core\Support\Scheduling\RunScheduledCommandInProcess;
 use Capell\Core\Support\Security\Checks\AutoUpdatesOffForAdvisoryCheck;
 use Capell\Core\Support\Security\Checks\DebugEnabledCheck;
 use Capell\Core\Support\Security\Checks\InsecureCookieCheck;
-use Capell\Core\Support\Security\Checks\InstallerEnabledCheck;
 use Capell\Core\Support\Security\Checks\KeyMissingCheck;
 use Capell\Core\Support\Security\Checks\SecurityAdvisoryCheck;
 use Capell\Core\Support\Security\Checks\UrlNotHttpsCheck;
@@ -474,6 +484,7 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
             ->registerMorphMap()
             ->registerPageVariationMorphAliases()
             ->registerGatePolicyGuesser()
+            ->registerEmbeddedAbilityGate()
             ->registerTranslationEvents()
             ->bootEventSourcing();
     }
@@ -549,6 +560,7 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
             RuntimeRefreshCommand::class,
             ThemeDoctorCommand::class,
             AuditStoredMediaUploadsCommand::class,
+            RepairLinkedVideoMediaCommand::class,
             PurgeSoftDeletedMediaCommand::class,
             PublishComponentsCommand::class,
             PublishMigrationsCommand::class,
@@ -620,6 +632,7 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
         Event::listen(PublicationTransitioned::class, RecordSitePublishedOnHomePagePublication::class);
         Event::listen(PageSaved::class, RecordSitePublishedOnHomePageSave::class);
         Event::listen(Login::class, RecordFirstSignIn::class);
+        Event::listen(Login::class, RecordLastSignIn::class);
         // Sites that were live before go-live dates were recorded.
         $this->app->tag([RecordPublishedSitesUpgradeStep::class], 'capell.upgrade-steps');
         $this->app->tag([AiProvenancePageStateContributor::class], PageStateContributor::TAG);
@@ -776,6 +789,15 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
         return $this;
     }
 
+    private function registerEmbeddedAbilityGate(): self
+    {
+        if (InstallMode::isEmbedded()) {
+            EmbeddedAbilityGate::register(Gate::getFacadeRoot());
+        }
+
+        return $this;
+    }
+
     private function registerMacros(): self
     {
         SchemaBlueprint::mixin(new BlueprintMacros);
@@ -794,7 +816,10 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
         $this->app->singleton(BackendResolver::class);
         $this->app->singleton(MediaCompositionGuidanceRegistry::class);
         $this->app->bindIf(AdminPanelUrlResolver::class, UnavailableAdminPanelUrlResolver::class);
-        $this->app->bindIf(UserAccess::class, TraitUserAccess::class);
+        $this->app->bindIf(RoleTemplatePermissions::class, NoRoleTemplatePermissions::class);
+        $this->app->bindIf(UserAccess::class, static fn (Application $app): UserAccess => InstallMode::isEmbedded()
+            ? $app->make(EmbeddedUserAccess::class)
+            : $app->make(TraitUserAccess::class));
         $this->app->bindIf(ExtensionEntitlements::class, NullExtensionEntitlements::class);
         $this->app->singletonIf(CommercialCatalogueStore::class);
         $this->app->singletonIf(SignedPackageLicenceManifest::class);
@@ -857,7 +882,7 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
         $this->app->bind(LayoutWidgetHost::class, static fn (Application $app): LayoutWidgetHost => $app->make(CapabilityRegistry::class)->get(LayoutWidgetHost::class));
         $this->app->bindIf(SecurityWeaknessAnalyser::class, NullSecurityWeaknessAnalyser::class);
         $this->app->tag([DebugEnabledCheck::class, UrlNotHttpsCheck::class, KeyMissingCheck::class,
-            InsecureCookieCheck::class, InstallerEnabledCheck::class, SecurityAdvisoryCheck::class,
+            InsecureCookieCheck::class, SecurityAdvisoryCheck::class,
             AutoUpdatesOffForAdvisoryCheck::class], SecurityWeaknessCheck::TAG);
         $this->app->tag([DebugEnabledRemediation::class, InsecureCookieRemediation::class,
             AutoUpdatesForAdvisoryRemediation::class], SecurityWeaknessRemediation::TAG);
@@ -892,6 +917,9 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
                 ? $app->make(RecordsExtensionContributionReceipt::class)
                 : null,
         ));
+        $this->callAfterResolving(InstallPatchRegistry::class, static function (InstallPatchRegistry $registry): void {
+            CoreInstallPatches::register($registry);
+        });
         $this->app->singleton(PublicationReadinessRegistry::class, fn ($app): PublicationReadinessRegistry => new PublicationReadinessRegistry($app));
         $this->app->singleton(PrivacySubjectRegistry::class, fn ($app): PrivacySubjectRegistry => new PrivacySubjectRegistry($app));
         $this->app->bindIf(PrivacyReviewResolutions::class, UnresolvedPrivacyReviewResolutions::class);
@@ -1129,6 +1157,13 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
                 ->timezone('UTC')
                 ->withoutOverlapping()
                 ->onOneServer();
+
+            // Daily redirect hit counts older than RedirectHitDay::RETENTION_DAYS.
+            $schedule->command('model:prune', ['--model' => [RedirectHitDay::class]])
+                ->dailyAt('01:35')
+                ->timezone('UTC')
+                ->withoutOverlapping()
+                ->onOneServer();
         });
 
         return $this;
@@ -1222,6 +1257,13 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
                 resolve(SchedulerHeartbeat::class)->record();
             })
                 ->name(SchedulerHeartbeat::SCHEDULE_NAME)
+                ->everyFiveMinutes();
+
+            // Proves a worker is taking jobs from each queue in capell.health.queues.
+            $schedule->call(static function (): void {
+                DispatchQueueHeartbeatsAction::run();
+            })
+                ->name(QueueHeartbeat::SCHEDULE_NAME)
                 ->everyFiveMinutes();
         });
 
@@ -1415,7 +1457,6 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
             fn (): ThemePreviewSigner => new ThemePreviewSigner(config('app.key', 'capell-theme')),
         );
         $this->app->scoped(ThemePreviewContext::class, fn (): ThemePreviewContext => ThemePreviewContext::none());
-        $this->app->singleton(InstallProfileRepository::class);
 
         $this->surface()->settingsClass(ThemeStudioSettings::group(), ThemeStudioSettings::class);
 
@@ -1528,6 +1569,7 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
     private function registerTranslationEvents(): self
     {
         Event::listen('eloquent.creating: ' . Translation::class, PageTranslationCreatingListener::class);
+        Event::listen('eloquent.saving: ' . Translation::class, PageTranslationSavingListener::class);
         Event::listen('eloquent.saved: ' . Translation::class, PageTranslationSavedListener::class);
         Event::listen('eloquent.deleted: ' . Translation::class, PageTranslationDeletedListener::class);
         Event::listen('eloquent.deleted: ' . Translation::class, [ReindexPropertyReferencesOnCascadeListener::class, 'translationDeleted']);

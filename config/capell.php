@@ -76,6 +76,10 @@ return [
             'minimum_free_bytes' => (int) env('CAPELL_HEALTH_MINIMUM_FREE_BYTES', 1073741824),
             'timeout_seconds' => (int) env('CAPELL_HEALTH_DISK_TIMEOUT_SECONDS', 10),
         ],
+        // Queues the scheduler sends a heartbeat job to every five minutes, so the doctor and Site Health
+        // can tell when no worker is taking jobs from them. Each entry is a queue on the default connection
+        // (default) or a connection and queue (redis:marketplace). Empty monitors the default connection's queue.
+        'queues' => array_values(array_filter(array_map(trim(...), explode(',', (string) env('CAPELL_HEALTH_QUEUES', ''))))),
         // Samples this server once a minute and warns when load, memory, swap or the
         // scheduler's own CPU use stays high. Notifications are off until switched on.
         'host' => [
@@ -170,8 +174,8 @@ return [
     /*
      * How this installation shells out. The binaries are resolved by
      * Capell\Core\Support\Process\RuntimeBinaryResolver, which falls back to the
-     * legacy capell-installer.php_binary / composer_binary keys, then PHP_BINARY,
-     * then the executable search path. Set these when Composer is a
+     * CAPELL_PHP_BINARY / CAPELL_COMPOSER_BINARY environment variables, then
+     * PHP_BINARY, then the executable search path. Set these when Composer is a
      * composer.phar or a wrapper script, or when the web user has no usable PATH.
      */
     'process' => [
@@ -424,9 +428,9 @@ return [
     // Cached plugin packages list
     'plugins' => [],
     // Packages that no longer exist and may remain only in an upgrade ledger. The version audit
-    // ignores them, so a retired package is not reported as a missing install. The installer
-    // is always ignored; list others here.
+    // ignores them, so a retired package is not reported as a missing install.
     'retired_packages' => [
+        'capell-app/installer',
         'capell-app/url-manager',
     ],
 
@@ -468,14 +472,22 @@ return [
         ],
     ],
 
+    // The super admin runs every site and the account. Every site has three default roles:
+    // Author, Editor and Administrator. Developer tools are a per-person switch, not a role.
     'roles' => [
         'super_admin' => env('CAPELL_SUPER_ADMIN_ROLE', 'super_admin'),
-        'admin' => env('CAPELL_ADMIN_ROLE', 'admin'),
+        'administrator' => env('CAPELL_ADMINISTRATOR_ROLE', 'administrator'),
         'editor' => env('CAPELL_EDITOR_ROLE', 'editor'),
-        'developer' => env('CAPELL_DEVELOPER_ROLE', 'developer'),
+        'author' => env('CAPELL_AUTHOR_ROLE', 'author'),
     ],
 
     'install' => [
+        // "standalone" gives Capell its own admin panel and Spatie role tables. "embedded" adds
+        // Capell to a panel the host already runs and keeps Capell's role templates in its own
+        // capell_role_assignments table, leaving the host's roles and permission tables untouched.
+        // CAPELL_INSTALL_MODE is the Cloud bootstrap's own setting (capell.cloud.install_mode).
+        'mode' => env('CAPELL_PANEL_MODE', 'standalone'),
+
         'debug' => (bool) env('CAPELL_INSTALL_DEBUG', env('CAPELL_INSTALL_DEBUG_PACKAGE_SELECTION', false)),
         'debug_package_selection' => (bool) env('CAPELL_INSTALL_DEBUG_PACKAGE_SELECTION', env('CAPELL_INSTALL_DEBUG', false)),
         'welcome_routes_web_path' => env('CAPELL_INSTALL_WELCOME_ROUTES_WEB_PATH', base_path('routes/web.php')),
@@ -483,110 +495,6 @@ return [
 
         // Test harnesses set this so the installer leaves the shared framework caches in place; a real install never does.
         'skip_optimize_clear' => (bool) env('CAPELL_INSTALL_SKIP_OPTIMIZE_CLEAR', false),
-
-        // Test harnesses set this so upgrade tests that do not cover the installer never meet its removal prompt.
-        'skip_installer_removal_offer' => (bool) env('CAPELL_INSTALL_SKIP_INSTALLER_REMOVAL_OFFER', false),
-
-        // Install suites, offered as "What are you building?" in the CLI installer.
-        // `packages` always install; `recommended` entries are pre-ticked and `optional`
-        // entries are offered unticked, each with a one-line reason (package => reason).
-        // `description` is shown by the browser installer and `--recommendation`, which install only
-        // `packages`, so it must not promise extensions; `suite_description` is the CLI suite line.
-        // Downloads the catalogue does not mark free are never pre-ticked: they may need a licence.
-        // Hosts may override these in their own config or capell-install-recommendations.php/json.
-        // Keep package identities source-backed: the repository drops names that are neither
-        // installed nor listed as downloadable, so a stale entry never reaches Composer.
-        'recommendations' => [
-            'blog' => [
-                'label' => 'Blog',
-                'description' => 'A public site with the admin workspace and frontend rendering.',
-                'suite_description' => 'Publish articles with archives and tags, and be found in search.',
-                'packages' => ['capell-app/admin', 'capell-app/frontend'],
-                'recommended' => [
-                    'capell-app/site-discovery' => 'Serve an XML sitemap so search engines find every published page.',
-                    'capell-app/blog' => 'Article publishing, archive pages and article widgets.',
-                    'capell-app/seo-suite' => 'SEO scoring, structured data and redirect management.',
-                    'capell-app/search' => 'A themeable results page and header search field.',
-                ],
-                'optional' => [
-                    'capell-app/tags' => 'Shared tags across pages and articles.',
-                    'capell-app/newsletter' => 'Collect and segment subscribers with double opt-in.',
-                    'capell-app/comments' => 'Moderated, threaded discussion on articles.',
-                    'capell-app/ga4-reports' => 'Google Analytics 4 traffic on the admin dashboard.',
-                ],
-                'theme' => 'default',
-                'demo' => true,
-                'order' => 10,
-            ],
-            'marketing' => [
-                'label' => 'Marketing site',
-                'description' => 'A content-managed marketing site with the admin workspace and frontend rendering.',
-                'suite_description' => 'A content-managed site with forms, navigation and SEO tooling.',
-                'packages' => ['capell-app/admin', 'capell-app/frontend'],
-                'recommended' => [
-                    'capell-app/site-discovery' => 'Serve an XML sitemap so search engines find every published page.',
-                    'capell-app/form-builder' => 'Spam-filtered forms with a submissions inbox.',
-                    'capell-app/navigation' => 'A visual menu builder for every site and language.',
-                    'capell-app/seo-suite' => 'SEO scoring, structured data and redirect management.',
-                ],
-                'optional' => [
-                    'capell-app/hero' => 'A responsive home hero with video or overlay backgrounds.',
-                    'capell-app/newsletter' => 'Collect and segment subscribers with double opt-in.',
-                    'capell-app/ga4-reports' => 'Google Analytics 4 traffic on the admin dashboard.',
-                    'capell-app/html-cache' => 'Full-page static HTML cache for faster delivery.',
-                ],
-                'theme' => 'default',
-                'demo' => true,
-                'order' => 20,
-            ],
-            'docs' => [
-                'label' => 'Help centre or documentation',
-                'description' => 'A help centre starting point with the admin workspace and frontend rendering.',
-                'suite_description' => 'A structured knowledge base that readers can search and browse.',
-                'packages' => ['capell-app/admin', 'capell-app/frontend'],
-                'recommended' => [
-                    'capell-app/site-discovery' => 'Serve an XML sitemap so search engines find every published page.',
-                    'capell-app/knowledge-base' => 'Collections of articles grouped into a public help centre.',
-                    'capell-app/search' => 'A themeable results page and header search field.',
-                    'capell-app/navigation' => 'A visual menu builder for every site and language.',
-                ],
-                'optional' => [
-                    'capell-app/publishing-studio' => 'Review-first release workflow with isolated workspaces.',
-                    'capell-app/seo-suite' => 'SEO scoring, structured data and redirect management.',
-                    'capell-app/html-cache' => 'Full-page static HTML cache for faster delivery.',
-                ],
-                'theme' => 'default',
-                'demo' => true,
-                'order' => 30,
-            ],
-            'client' => [
-                'label' => 'Client or agency site',
-                'description' => 'A client site with the admin workspace and frontend rendering.',
-                'suite_description' => 'Visual page building with a media library and safe publishing.',
-                'packages' => ['capell-app/admin', 'capell-app/frontend'],
-                'recommended' => [
-                    'capell-app/site-discovery' => 'Serve an XML sitemap so search engines find every published page.',
-                    'capell-app/layout-builder' => 'Compose pages visually from reusable widgets and areas.',
-                    'capell-app/media-library' => 'One consistent media field and a media-health dashboard.',
-                    'capell-app/form-builder' => 'Spam-filtered forms with a submissions inbox.',
-                ],
-                'optional' => [
-                    'capell-app/publishing-studio' => 'Review-first release workflow with isolated workspaces.',
-                    'capell-app/site-monitor' => 'Uptime, SSL and domain-expiry monitoring.',
-                    'capell-app/privacy-center' => 'A system of record for consent and privacy obligations.',
-                ],
-                'theme' => 'default',
-                'demo' => true,
-                'order' => 40,
-            ],
-            'headless' => [
-                'label' => 'Headless API',
-                'description' => 'Core content and delivery APIs without the bundled public frontend.',
-                'packages' => [],
-                'demo' => false,
-                'order' => 50,
-            ],
-        ],
 
         'admin_user' => [
             'name' => env('CAPELL_SETUP_ADMIN_NAME', ''),

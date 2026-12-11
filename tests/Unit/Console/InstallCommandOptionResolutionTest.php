@@ -5,7 +5,6 @@ declare(strict_types=1);
 use Capell\Core\Console\Commands\InstallCommand;
 use Capell\Core\Data\Install\DeveloperToolingChoiceData;
 use Capell\Core\Data\Install\InstallHandoffData;
-use Capell\Core\Data\InstallInputData;
 use Capell\Core\Data\NewUserData;
 use Capell\Core\Facades\CapellCore;
 use Capell\Core\Support\Install\Cli\InstallCacheOptionCatalog;
@@ -15,7 +14,6 @@ use Capell\Core\Support\Install\Cli\InstallPackageSetComposer;
 use Capell\Core\Support\Install\Cli\InstallPostInstallOptionResolver;
 use Capell\Core\Support\Install\Cli\InstallUserPrompter;
 use Capell\Core\Support\Install\DeveloperToolingInstallationState;
-use Capell\Core\Support\Install\InstallInputFactory;
 use Capell\Core\Support\Install\InstallSiteName;
 use Capell\Tests\Fixtures\Models\User;
 use Illuminate\Console\OutputStyle;
@@ -27,92 +25,21 @@ use Symfony\Component\Console\Command\Command as SymfonyCommand;
 use Symfony\Component\Console\Input\ArrayInput;
 use Symfony\Component\Console\Output\BufferedOutput;
 
-it('parses fresh install options and rejects unsupported values', function (): void {
+it('parses the force option as a fresh install that skips the confirmation', function (): void {
     expect(callInstallCommandMethod(installCommandForOptions([]), 'freshInstallOptions'))->toBe([false, false])
-        ->and(callInstallCommandMethod(installCommandForOptions(['--fresh' => true]), 'freshInstallOptions'))->toBe([true, false])
-        ->and(callInstallCommandMethod(installCommandForOptions(['--fresh' => 'force']), 'freshInstallOptions'))->toBe([true, true]);
-
-    expect(fn (): mixed => callInstallCommandMethod(installCommandForOptions(['--fresh' => 'yes']), 'freshInstallOptions'))
-        ->toThrow(InvalidArgumentException::class, 'only accepts "force"');
+        ->and(callInstallCommandMethod(installCommandForOptions(['--force' => true]), 'freshInstallOptions'))->toBe([true, true]);
 });
 
-it('applies install recommendation defaults and validates recommendation options', function (): void {
-    config([
-        'capell.install.recommendations' => [
-            'blog' => [
-                'label' => 'Blog',
-                'description' => 'A blog bundle.',
-                'packages' => ['capell-app/core'],
-                'theme' => 'default',
-                'demo' => true,
-            ],
-        ],
-    ]);
-
-    $noRecommendation = installCommandForOptions([]);
-    expect(callInstallCommandMethod($noRecommendation, 'applyInstallRecommendationDefaults'))->toBeNull();
-
-    $skip = installCommandForOptions(['--recommendation-action' => 'skip']);
-    expect(callInstallCommandMethod($skip, 'applyInstallRecommendationDefaults'))->toBeNull()
-        ->and($skip->option('packages'))->toBe('');
-
-    $skipWithExplicitPackages = installCommandForOptions([
-        '--recommendation-action' => 'skip',
-        '--packages' => 'capell-app/core',
-    ]);
-    expect(callInstallCommandMethod($skipWithExplicitPackages, 'applyInstallRecommendationDefaults'))->toBeNull()
-        ->and($skipWithExplicitPackages->option('packages'))->toBe('capell-app/core');
-
-    $customWithoutPackages = installCommandForOptions(['--recommendation-action' => 'custom']);
-    expect(callInstallCommandMethod($customWithoutPackages, 'applyInstallRecommendationDefaults'))
-        ->toBe(SymfonyCommand::FAILURE);
-
-    $custom = installCommandForOptions([
-        '--recommendation-action' => 'custom',
-        '--packages' => 'capell-app/core',
-    ]);
-    expect(callInstallCommandMethod($custom, 'applyInstallRecommendationDefaults'))->toBeNull();
-
-    $selected = installCommandForOptions(['--recommendation' => 'blog']);
-    expect(callInstallCommandMethod($selected, 'applyInstallRecommendationDefaults'))->toBeNull()
-        ->and($selected->option('packages'))->toBe('capell-app/core')
-        ->and($selected->option('theme'))->toBe('default')
-        ->and($selected->option('demo'))->toBeTrue();
-
-    $explicit = installCommandForOptions([
-        '--recommendation' => 'blog',
-        '--recommendation-action' => 'select',
-        '--packages' => 'custom/package',
-        '--theme' => 'custom-theme',
-        '--demo' => false,
-    ]);
-    expect(callInstallCommandMethod($explicit, 'applyInstallRecommendationDefaults'))->toBeNull()
-        ->and($explicit->option('packages'))->toBe('custom/package')
-        ->and($explicit->option('theme'))->toBe('custom-theme')
-        ->and($explicit->option('demo'))->toBeFalse();
-
-    expect(callInstallCommandMethod(installCommandForOptions(['--recommendation-action' => 'invalid']), 'applyInstallRecommendationDefaults'))
-        ->toBe(SymfonyCommand::FAILURE)
-        ->and(callInstallCommandMethod(installCommandForOptions(['--recommendation-action' => 'select']), 'applyInstallRecommendationDefaults'))
-        ->toBe(SymfonyCommand::FAILURE)
-        ->and(callInstallCommandMethod(installCommandForOptions(['--recommendation' => 'missing']), 'applyInstallRecommendationDefaults'))
-        ->toBe(SymfonyCommand::FAILURE);
-});
-
-it('resolves demo languages and sites from explicit options or safe defaults', function (): void {
+it('resolves demo content to one site in the application language', function (): void {
     config([
         'app.locale' => 'cy',
         'app.name' => 'Capell Demo',
     ]);
 
-    expect(callInstallCommandMethod(installCommandForOptions(['--languages' => 'en, fr, ,de']), 'resolveLanguages'))
-        ->toBe(['en', 'fr', 'de'])
-        ->and(callInstallCommandMethod(installCommandForOptions(['--sites' => 'Main, Knowledge, ,Services']), 'resolveSites'))
-        ->toBe(['Main', 'Knowledge', 'Services'])
-        ->and(callInstallCommandMethod(installCommandForOptions(['--demo' => true]), 'resolveLanguages'))
-        ->toBe(['en', 'cy', 'fr', 'de'])
+    expect(callInstallCommandMethod(installCommandForOptions(['--demo' => true]), 'resolveLanguages'))
+        ->toBe(['cy'])
         ->and(callInstallCommandMethod(installCommandForOptions(['--demo' => true]), 'resolveSites'))
-        ->toBe(['Capell Demo', 'Capell Knowledge', 'Capell Services'])
+        ->toBe(['Capell Demo'])
         ->and(callInstallCommandMethod(installCommandForOptions([]), 'resolveLanguages'))
         ->toBe(['cy'])
         ->and(callInstallCommandMethod(installCommandForOptions([]), 'resolveSites'))
@@ -247,25 +174,23 @@ it('uses cache defaults that exist for the current application', function (): vo
         ->and($resolver->resolve(false, true, fn (): bool => false))->toBe(['all']);
 });
 
-it('creates new admin user data only when all non-interactive options are present', function (): void {
-    $newUser = requiredInstallNewUser(installUserPrompterForOptions([
-        '--name' => 'Capell Admin',
-        '--email' => 'admin@example.test',
-        '--password' => 'secret-password',
-    ])->newUserFromOptions('Capell Admin', 'admin@example.test', 'secret-password'));
+it('creates an administrator with a generated password from --admin-email and rejects an invalid email', function (): void {
+    $prompter = installUserPrompterForOptions(['--admin-email' => 'jo.bloggs@example.test']);
+    $newUser = requiredInstallNewUser($prompter->newUserFromAdminEmail('  jo.bloggs@example.test  '));
+    $otherUser = requiredInstallNewUser(installUserPrompterForOptions([])->newUserFromAdminEmail('jo.bloggs@example.test'));
 
-    expect($newUser)->toBeInstanceOf(NewUserData::class)
-        ->and($newUser->name)->toBe('Capell Admin')
-        ->and($newUser->email)->toBe('admin@example.test')
-        ->and($newUser->password)->toBe('secret-password');
+    expect($newUser->email)->toBe('jo.bloggs@example.test')
+        ->and($newUser->name)->toBe('Jo Bloggs')
+        ->and(strlen($newUser->password))->toBeGreaterThanOrEqual(32)
+        ->and($otherUser->password)->not->toBe($newUser->password);
 
-    expect(fn (): ?NewUserData => installUserPrompterForOptions([])->newUserFromOptions('Missing email', null, null))
-        ->toThrow(InvalidArgumentException::class, 'Pass --name, --email, and --password together');
+    expect(fn (): ?NewUserData => installUserPrompterForOptions([])->newUserFromAdminEmail('not-an-email'))
+        ->toThrow(InvalidArgumentException::class, 'Pass a valid email address with --admin-email.');
 });
 
-it('uses installer configuration for first user defaults when options are absent', function (): void {
+it('uses install configuration for the first user when no --admin-email is given', function (): void {
     config([
-        'capell-installer.admin_user' => [
+        'capell.install.admin_user' => [
             'name' => 'Configured Admin',
             'email' => 'configured@example.test',
             'password' => 'configured-password',
@@ -274,7 +199,7 @@ it('uses installer configuration for first user defaults when options are absent
     ]);
 
     $command = installCommandForOptions([]);
-    $configuredUser = requiredInstallNewUser(installUserPrompterForOptions([])->newUserFromOptions(null, null, null));
+    $configuredUser = requiredInstallNewUser(installUserPrompterForOptions([])->newUserFromAdminEmail(null));
 
     expect($configuredUser)->toBeInstanceOf(NewUserData::class)
         ->and($configuredUser->name)->toBe('Configured Admin')
@@ -302,36 +227,35 @@ it('resolves non-interactive fresh demo defaults without prompting', function ()
     });
 
     $freshDemoCommand = installCommandForOptions([
-        '--fresh' => 'force',
+        '--force' => true,
         '--demo' => true,
-        '--package-mode' => 'all',
     ]);
     $explicitDemoCommand = installCommandForOptions([
-        '--fresh' => 'force',
+        '--force' => true,
         '--demo' => true,
         '--url' => 'https://example.test',
     ]);
     $allPackagesCommand = installCommandForOptions([
-        '--all-packages' => true,
+        '--packages' => 'all',
     ]);
 
     expect(callInstallCommandMethod($freshDemoCommand, 'shouldUseFreshDemoDefaults'))->toBeTrue()
         ->and(callInstallCommandMethod($freshDemoCommand, 'shouldUseFreshDemoPackageDefaults'))->toBeTrue()
         ->and(callInstallCommandMethod($freshDemoCommand, 'shouldInstallAllPackages'))->toBeTrue()
         ->and(callInstallCommandMethod($freshDemoCommand, 'shouldIncludeDemoPackagesAfterSelection'))->toBeTrue()
-        ->and(developerToolingChoiceForOptions($freshDemoCommand)->installDeveloperTooling)->toBeFalse()
-        ->and(developerToolingChoiceForOptions($freshDemoCommand)->configureBoostDeveloperTooling)->toBeFalse()
-        ->and(callInstallCommandMethod($freshDemoCommand, 'resolveLanguages'))->toBe(['en', 'cy', 'fr', 'de'])
-        ->and(callInstallCommandMethod($freshDemoCommand, 'resolveSites'))->toBe(['Capell Demo', 'Capell Knowledge', 'Capell Services'])
+        ->and(developerToolingChoiceForOptions()->installDeveloperTooling)->toBeFalse()
+        ->and(developerToolingChoiceForOptions()->configureBoostDeveloperTooling)->toBeFalse()
+        ->and(callInstallCommandMethod($freshDemoCommand, 'resolveLanguages'))->toBe(['cy'])
+        ->and(callInstallCommandMethod($freshDemoCommand, 'resolveSites'))->toBe(['Capell Demo'])
         ->and(callInstallCommandMethod($explicitDemoCommand, 'shouldUseFreshDemoDefaults'))->toBeFalse()
         ->and(callInstallCommandMethod($allPackagesCommand, 'shouldInstallAllPackages'))->toBeTrue();
 });
 
-it('requires missing foundation packages when all-package mode is selected', function (): void {
+it('requires missing foundation packages when --packages=all is given', function (): void {
     CapellCore::clearPackages();
 
     $command = installCommandForOptions([
-        '--package-mode' => 'all',
+        '--packages' => 'all',
     ]);
 
     expect(callInstallCommandMethod($command, 'installTimePackageNamesFromSelection'))
@@ -354,16 +278,15 @@ it('covers non-interactive install command branch decisions and manual-change re
     });
 
     $allPackagesCommand = installCommandForOptions([
-        '--all-packages' => true,
+        '--packages' => 'all',
     ]);
-    $developerToolingCommand = installCommandForOptions([]);
     $invalidThemeCommand = installCommandForOptions([
         '--theme' => 'missing-theme',
     ]);
 
     expect(callInstallCommandMethod($allPackagesCommand, 'shouldIncludeDemoPackagesAfterSelection'))->toBeTrue()
-        ->and(developerToolingChoiceForOptions($developerToolingCommand)->installDeveloperTooling)->toBeTrue()
-        ->and(developerToolingChoiceForOptions($developerToolingCommand)->configureBoostDeveloperTooling)->toBeFalse()
+        ->and(developerToolingChoiceForOptions()->installDeveloperTooling)->toBeTrue()
+        ->and(developerToolingChoiceForOptions()->configureBoostDeveloperTooling)->toBeFalse()
         ->and(callInstallCommandMethod($invalidThemeCommand, 'resolveThemeSelection'))->toBe([null, SymfonyCommand::FAILURE])
         ->and(resolve(InstallPackageSetComposer::class)->formatThemeCandidatesForConsole([
             'none' => 'No starter theme',
@@ -404,48 +327,27 @@ it('uses the install command non-interactive fallback before prompting for an ad
     expect(fn (): array => installUserPrompterForOptions([])->resolveUserInput(null, null, false, false))
         ->toThrow(
             RuntimeException::class,
-            'Admin user is required in non-interactive mode. Pass --name=<name>, --email=<email>, and --password=<password>.',
+            'Admin user is required in non-interactive mode. Pass --admin-email=<email>.',
         );
 });
 
-it('resolves command user and role-user inputs without interactive prompts', function (): void {
-    $newUser = new NewUserData(
-        name: 'Capell Admin',
-        email: 'admin@example.test',
-        password: 'secret-password',
-    );
+it('resolves the fresh demo administrator without interactive prompts or a known password', function (): void {
+    $freshDemoUser = installUserPrompterForOptions([])->resolveUserInput(null, null, true, true);
 
-    $prompter = installUserPrompterForOptions([]);
-
-    $conflict = $prompter->resolveUserInput('existing@example.test', $newUser, true, true);
-    $freshDemoUser = $prompter->resolveUserInput(null, null, true, true);
-    $missingPassword = $prompter->resolveAdditionalUsersInput(true, null, resolve(InstallInputFactory::class));
-    $roleUsers = $prompter->resolveAdditionalUsersInput(true, 'shared-password', resolve(InstallInputFactory::class));
-
-    expect($conflict)->toBe([null, null, SymfonyCommand::FAILURE])
-        ->and($freshDemoUser[0])->toBeNull()
+    expect($freshDemoUser[0])->toBeNull()
         ->and($freshDemoUser[1])->toBeInstanceOf(NewUserData::class)
         ->and(requiredInstallNewUser($freshDemoUser[1])->email)->toBe('admin@example.test')
-        ->and($freshDemoUser[2])->toBeNull()
-        ->and($missingPassword)->toBe([[], SymfonyCommand::FAILURE])
-        ->and($roleUsers[0])->toHaveCount(2)
-        ->and($roleUsers[0][0]->email)->toBe('super-admin@example.test')
-        ->and($roleUsers[0][0]->roleName)->toBe('super_admin')
-        ->and($roleUsers[0][1]->email)->toBe('editor@example.test')
-        ->and($roleUsers[0][1]->roleName)->toBe('editor')
-        ->and($roleUsers[1])->toBeNull();
+        ->and(requiredInstallNewUser($freshDemoUser[1])->password)->not->toBe('password')
+        ->and($freshDemoUser[2])->toBeNull();
 });
 
-it('normalises array list options and exposes installer package options', function (): void {
+it('normalises list options', function (): void {
     $command = installCommandForOptions([
-        '--languages' => [' en ', '', 'fr'],
-        '--sites' => [' Main Site ', null, 'Knowledge'],
+        '--packages' => ' capell-app/admin, ,capell-app/frontend ',
     ]);
 
-    expect(callInstallCommandMethod($command, 'parseListOption', 'languages'))->toBe(['en', 'fr'])
-        ->and(callInstallCommandMethod($command, 'parseListOption', 'sites'))->toBe(['Main Site', 'Knowledge'])
-        ->and(callInstallCommandMethod(installCommandForOptions(['--languages' => ' , ']), 'parseListOption', 'languages'))->toBeNull()
-        ->and(callInstallCommandMethod($command, 'installerPackageName'))->toBe('capell-app/installer')
+    expect(callInstallCommandMethod($command, 'parseListOption', 'packages'))->toBe(['capell-app/admin', 'capell-app/frontend'])
+        ->and(callInstallCommandMethod(installCommandForOptions(['--packages' => ' , ']), 'parseListOption', 'packages'))->toBeNull()
         ->and(InstallCacheOptionCatalog::optionalOptions())->toHaveKeys([
             'admin',
             'components',
@@ -479,9 +381,8 @@ it('validates existing admin user selections before install input is built', fun
         ->toBe('The selected user does not exist.');
 });
 
-it('ignores incomplete installer admin user config', function (): void {
+it('ignores incomplete install admin user config', function (): void {
     config([
-        'capell-installer.admin_user' => 'not an array',
         'capell.install.admin_user' => [
             'name' => '  ',
             'email' => 'fallback@example.test',
@@ -489,7 +390,7 @@ it('ignores incomplete installer admin user config', function (): void {
         ],
     ]);
 
-    expect(installUserPrompterForOptions([])->newUserFromOptions(null, null, null))->toBeNull();
+    expect(installUserPrompterForOptions([])->newUserFromAdminEmail(null))->toBeNull();
 });
 
 /**
@@ -572,29 +473,27 @@ function callInstallCommandMethod(InstallCommand $command, string $method, mixed
     return $reflectionMethod->invoke($command, ...$arguments);
 }
 
-function developerToolingChoiceForOptions(InstallCommand $command): DeveloperToolingChoiceData
+function developerToolingChoiceForOptions(): DeveloperToolingChoiceData
 {
     return resolve(InstallPostInstallOptionResolver::class)->resolveDeveloperToolingChoiceForPlan(
-        developerToolingRequested: (bool) $command->option('developer-tooling'),
-        skipBoostInstall: (bool) $command->option('no-boost-install'),
+        developerToolingRequested: false,
+        skipBoostInstall: false,
         developerToolingInstalled: resolve(DeveloperToolingInstallationState::class)->isInstalled(),
     );
 }
 
-it('refuses known fresh demo credentials in production before install work', function (): void {
-    app()->instance('env', 'production');
-    $command = installCommandForOptions(['--fresh' => 'force', '--demo' => true]);
-    expect(callInstallCommandMethod($command, 'bootInstallCommand'))->toBe(SymfonyCommand::FAILURE);
-});
-
-it('allows an explicit production demo credential grant and unique passwords', function (): void {
-    app()->instance('env', 'production');
-    $command = installCommandForOptions(['--fresh' => 'force', '--demo' => true, '--allow-demo-credentials' => true]);
-    expect(callInstallCommandMethod($command, 'bootInstallCommand'))->toBeNull();
+it('refuses the known demo administrator credentials in production', function (): void {
     $safe = new NewUserData(name: 'Operator', email: 'admin@example.test', password: 'unique-password');
-    expect(callInstallCommandMethod(installCommandForOptions([]), 'administratorCredentialsAreSafe', $safe))->toBeTrue();
     $known = new NewUserData(name: 'Operator', email: 'ADMIN@example.test', password: 'password');
-    expect(callInstallCommandMethod(installCommandForOptions([]), 'administratorCredentialsAreSafe', $known))->toBeFalse();
+
+    app()->detectEnvironment(fn (): string => 'production');
+
+    try {
+        expect(callInstallCommandMethod(installCommandForOptions([]), 'administratorCredentialsAreSafe', $safe))->toBeTrue()
+            ->and(callInstallCommandMethod(installCommandForOptions([]), 'administratorCredentialsAreSafe', $known))->toBeFalse();
+    } finally {
+        app()->detectEnvironment(fn (): string => 'testing');
+    }
 });
 
 it('accepts Enter at the final installation review and still honours an explicit No', function (array $keys, bool $expected): void {
@@ -620,13 +519,12 @@ it('rejects site addresses that cannot be persisted as a site origin and path', 
 it('ends the default install with the single install confirmation and honours No', function (array $keys, bool $expected): void {
     $command = installCommandForOptions([], true);
     new ReflectionProperty(InstallCommand::class, 'basicInstall')->setValue($command, true);
-    $input = new InstallInputData(siteUrl: 'https://example.test', packages: [], languages: [], demoContent: false, cachesToClear: [], generateSitemap: false, generateStaticSite: false);
     $fallback = new ReflectionProperty(Prompt::class, 'shouldFallback');
     $previousFallback = $fallback->getValue();
     Prompt::fake($keys);
     $fallback->setValue(null, false);
     try {
-        expect(callInstallCommandMethod($command, 'reviewInstallation', $input))->toBe($expected);
+        expect(callInstallCommandMethod($command, 'reviewInstallation'))->toBe($expected);
         Prompt::assertStrippedOutputContains('Install Capell with these settings?');
         Prompt::assertStrippedOutputDoesntContain('Confirm your installation settings');
     } finally {
@@ -636,15 +534,6 @@ it('ends the default install with the single install confirmation and honours No
 
 it('keeps explicitly empty package selections out of the basic defaults', function (): void {
     expect(callInstallCommandMethod(installCommandForOptions(['--packages' => ''], true), 'usesBasicInstall'))->toBeFalse();
-});
-
-it('restores the saved site URL and downloads missing profile packages through Composer', function (): void {
-    config(['capell.install_profiles' => ['owned-profile' => ['packages' => ['capell-app/admin', 'vendor/not-yet-downloaded'], 'site_url' => 'https://example.test:8443/blog']]]);
-    $command = installCommandForOptions(['--profile' => 'owned-profile', '--plan' => true]);
-    expect(callInstallCommandMethod($command, 'bootInstallCommand'))->toBeNull()
-        ->and($command->option('url'))->toBe('https://example.test:8443/blog')
-        ->and($command->option('packages'))->toBe('capell-app/admin')
-        ->and(callInstallCommandMethod($command, 'installTimePackageNamesFromSelection'))->toContain('vendor/not-yet-downloaded');
 });
 
 it('asks the interactive default install for the site name and offers the application name', function (): void {

@@ -6,6 +6,9 @@ namespace Capell\Core\Actions\Install;
 
 use Capell\Core\Contracts\Permissions\UserAccess;
 use Capell\Core\Contracts\ProgressReporter;
+use Capell\Core\Enums\Install\InstallMode;
+use Capell\Core\Enums\Permissions\RoleTemplate;
+use Capell\Core\Support\Permissions\DeveloperTools;
 use Capell\Core\Support\Permissions\PermissionTeamContext;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Database\Eloquent\Model;
@@ -23,6 +26,12 @@ final class GrantInstallUserAdminAccessAction
 
     public function handle(Authenticatable $user, ProgressReporter $reporter): void
     {
+        if (InstallMode::isEmbedded()) {
+            $this->grantAdministratorRole($user, $reporter);
+
+            return;
+        }
+
         if (! Schema::hasTable((string) config('permission.table_names.roles', 'roles')) || ! Schema::hasTable((string) config('permission.table_names.model_has_roles', 'model_has_roles'))) {
             return;
         }
@@ -34,6 +43,9 @@ final class GrantInstallUserAdminAccessAction
             $role = PermissionTeamContext::run(null, fn (): \Spatie\Permission\Contracts\Role => Role::findOrCreate($superAdminRoleName, 'web'));
 
             $access = resolve(UserAccess::class);
+
+            // The first person on a fresh install is the super admin, so they start with the developer tools on.
+            $this->showDeveloperTools($user);
 
             if ($access->managesRoles($user)) {
                 $access->assignGlobally($user, $role);
@@ -51,6 +63,30 @@ final class GrantInstallUserAdminAccessAction
         } catch (Throwable) {
             $reporter->report('→ Admin role could not be assigned automatically; assign panel access manually.');
         }
+    }
+
+    /**
+     * Nobody is a super admin in an embedded install, so the install user is given the Administrator
+     * role on every site, in Capell's own table, and the developer tools.
+     */
+    private function grantAdministratorRole(Authenticatable $user, ProgressReporter $reporter): void
+    {
+        try {
+            resolve(UserAccess::class)->assignGlobally($user, RoleTemplate::Administrator->value);
+            $this->showDeveloperTools($user);
+            $reporter->report('✓ Gave the install user the Administrator role on every site.');
+        } catch (Throwable) {
+            $reporter->report('→ The Administrator role could not be given automatically; give it to the install user by hand.');
+        }
+    }
+
+    private function showDeveloperTools(Authenticatable $user): void
+    {
+        if (! $user instanceof Model || ! Schema::hasColumn($user->getTable(), DeveloperTools::COLUMN)) {
+            return;
+        }
+
+        $user->forceFill([DeveloperTools::COLUMN => true])->save();
     }
 
     private function assignRoleDirectly(Authenticatable $user, Role $role): void

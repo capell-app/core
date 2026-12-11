@@ -6,6 +6,7 @@ use Capell\Admin\Actions\CreateDefaultPagesAction;
 use Capell\Core\Actions\CreateDefaultLanguagesAction;
 use Capell\Core\Actions\FirstRun\ResolveGuidedSetupStateAction;
 use Capell\Core\Contracts\ProgressReporter;
+use Capell\Core\Data\FirstRun\GuidedSetupStateData;
 use Capell\Core\Data\InstallInputData;
 use Capell\Core\Data\UpgradeContext;
 use Capell\Core\Events\CapellInstallationCompleted;
@@ -100,6 +101,15 @@ it('offers guided setup to the site a first install made, beside the pages packa
         ->and(ResolveGuidedSetupStateAction::isFreshInstall($site))->toBeTrue()
         ->and($state->needsSetup)->toBeTrue()
         ->and($state->siteId)->toBe((int) $site->getKey());
+});
+
+it('leaves the guided setup track for the person to choose after any other install', function (): void {
+    $site = installStepSite();
+
+    completeInstall(initialInstallation: true);
+
+    expect(ResolveGuidedSetupStateAction::isFreshInstall($site->refresh()))->toBeTrue()
+        ->and(GuidedSetupStateData::forSite($site)->track)->toBeNull();
 });
 
 it("offers the blog suite's page set to a first install of that suite, beside the blog pages it seeded", function (): void {

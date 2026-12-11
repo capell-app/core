@@ -288,6 +288,22 @@
         ],
         "foreign_keys": []
     },
+    "capell_role_assignments": {
+        "indexes": [
+            "capell_role_assignments_assignable_index",
+            "capell_role_assignments_identity_unique",
+            "capell_role_assignments_site_id_foreign",
+            "primary"
+        ],
+        "foreign_keys": [
+            {
+                "name": "capell_role_assignments_site_id_foreign",
+                "columns": ["site_id"],
+                "foreign_table": "sites",
+                "foreign_columns": ["id"]
+            }
+        ]
+    },
     "capell_security_remediation_approvals": {
         "indexes": [
             "capell_security_remediation_approvals_weakness_id_unique",
@@ -457,6 +473,7 @@
             "languages_default_order_name_index",
             "languages_deleted_by_foreign",
             "languages_fallback_language_id_foreign",
+            "languages_one_default_unique",
             "languages_order_index",
             "languages_status_index",
             "languages_updated_by_foreign",
@@ -920,6 +937,17 @@
         "foreign_keys": [
             {
                 "name": "redirect_health_snapshots_page_url_id_foreign",
+                "columns": ["page_url_id"],
+                "foreign_table": "page_urls",
+                "foreign_columns": ["id"]
+            }
+        ]
+    },
+    "redirect_hit_days": {
+        "indexes": ["primary", "redirect_hit_days_day_index"],
+        "foreign_keys": [
+            {
+                "name": "redirect_hit_days_page_url_id_foreign",
                 "columns": ["page_url_id"],
                 "foreign_table": "page_urls",
                 "foreign_columns": ["id"]
