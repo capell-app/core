@@ -29,6 +29,7 @@ use Capell\Core\Support\Install\InstallRunState;
 use Capell\Core\Support\Install\InstallSiteTypes;
 use Capell\Core\Support\Install\InstallStepExecutor;
 use Capell\Core\Support\Install\RemembersInstallPatchDecision;
+use Capell\Core\Support\Marketplace\InstallReceipts;
 use Capell\Core\Support\Migration\MigrationFilesystemInterface;
 use Capell\Core\Support\Process\ArtisanSubprocessRunner;
 use Capell\Core\Support\Process\ProcessFactoryInterface;
@@ -2702,7 +2703,6 @@ it('asks only the site name, site type and email on the default path, then ends 
         ->expectsQuestion('What is the site called?', 'Hartley Dental')
         ->expectsQuestion('What are you building?', 'site')
         ->expectsQuestion('Email', 'ben.hartley@example.test')
-        ->expectsConfirmation('Install Capell with these settings?', 'yes')
         ->doesntExpectOutputToContain("What is the site's address?")
         ->doesntExpectOutputToContain('Start with sample content')
         ->expectsOutputToContain('https://hartley.test/admin/sign-in-link?user=1&signature=one-time')
@@ -2746,7 +2746,6 @@ it('asks only the site name, the site type and the email, and installs the theme
         ->expectsQuestion('What is the site called?', 'Hartley Help')
         ->expectsQuestion('What are you building?', 'docs')
         ->expectsQuestion('Email', 'ben@example.test')
-        ->expectsConfirmation('Install Capell with these settings?', 'yes')
         ->assertSuccessful();
 
     // Business is also installed, so a theme question would have had two answers to offer.
@@ -2781,7 +2780,7 @@ it('starts an unattended install from a free theme when the site type names one 
     expect($fake->capturedInput->selectedThemeKey)->toBe('default')
         ->and($fake->capturedInput->extraPackages)->not->toContain('capell-app/theme-business');
 })->with([
-    'named site type' => [['--preset' => 'marketing', '--admin-email' => 'owner@example.test']],
+    'named site type' => [['--site-type' => 'marketing', '--admin-email' => 'owner@example.test']],
     'email only, which takes the default site type' => [['--admin-email' => 'owner@example.test']],
 ]);
 
@@ -2804,7 +2803,6 @@ it("installs the theme named with --theme instead of the site type's theme", fun
     artisanCommand('capell:install', ['--theme' => 'business', '--site-name' => 'Hartley Help'])
         ->expectsQuestion('What are you building?', 'docs')
         ->expectsQuestion('Email', 'ben@example.test')
-        ->expectsConfirmation('Install Capell with these settings?', 'yes')
         ->assertSuccessful();
 
     // The help centre starts from Knowledge; --theme wins.
@@ -2824,7 +2822,6 @@ it('asks only for the email on a fresh application where this run adds Admin, an
     artisanCommand('capell:install', ['--site-name' => 'Hartley Dental'])
         ->expectsQuestion('What are you building?', 'site')
         ->expectsQuestion('Email', 'ben@example.test')
-        ->expectsConfirmation('Install Capell with these settings?', 'yes')
         ->expectsOutputToContain('https://hartley.test/admin/sign-in-link?user=1&signature=one-time')
         ->assertSuccessful();
 
@@ -2962,7 +2959,6 @@ it('asks for the site address only when APP_URL is not a usable address', functi
     artisanCommand('capell:install', ['--admin-email' => $existing->email, '--site-name' => 'Hartley Dental'])
         ->expectsQuestion("What is the site's address?", 'https://hartley.test')
         ->expectsQuestion('What are you building?', 'site')
-        ->expectsConfirmation('Install Capell with these settings?', 'yes')
         ->assertSuccessful();
 
     expect($fake->capturedInput->siteUrl)->toBe('https://hartley.test');
@@ -2982,38 +2978,20 @@ it('asks only for an email and generates the password even when this install add
     artisanCommand('capell:install', ['--site-name' => 'Hartley Dental'])
         ->expectsQuestion('What are you building?', 'site')
         ->expectsQuestion('Email', 'ben@example.test')
-        ->expectsConfirmation('Install Capell with these settings?', 'yes')
         ->assertSuccessful();
 
     expect(mb_strlen((string) $fake->capturedInput->newUser?->password))->toBeGreaterThanOrEqual(32)
         ->and($fake->capturedInput->demoContent)->toBeFalse();
 });
 
-it('installs nothing when the single confirmation is declined', function (): void {
-    setupInstallTest(['capell-app/core', 'capell-app/admin', 'capell-app/frontend'], foundationThemeAvailable: true);
-    configureInstallSuiteForTest();
-    $fake = bindFakeRunInstallAction();
-    $build = bindInstallCommandFrontendBuild();
-    $existing = createTestUser();
-
-    artisanCommand('capell:install', ['--url' => 'https://hartley.test', '--admin-email' => $existing->email, '--site-name' => 'Hartley Dental'])
-        ->expectsQuestion('What are you building?', 'site')
-        ->expectsConfirmation('Install Capell with these settings?', 'no')
-        ->expectsOutput('Installation cancelled. No installation changes were applied.')
-        ->assertSuccessful();
-
-    expect($fake->callCount)->toBe(0)
-        ->and($build->calls)->toBe(0);
-});
-
-it('lists only the nine install options in help, none of them marked advanced', function (): void {
+it('lists only the eleven install options in help, none of them marked advanced', function (): void {
     $options = resolve(Kernel::class)->all()['capell:install']->getDefinition()->getOptions();
     $advanced = array_keys(array_filter(
         $options,
         static fn (InputOption $option): bool => str_starts_with($option->getDescription(), 'Advanced:'),
     ));
 
-    expect(array_keys($options))->toEqualCanonicalizing(['preset', 'packages', 'theme', 'site-name', 'url', 'admin-email', 'demo', 'force', 'plan'])
+    expect(array_keys($options))->toEqualCanonicalizing(['site-type', 'packages', 'theme', 'site-name', 'url', 'admin-email', 'demo', 'force', 'plan', 'panel', 'open'])
         ->and($advanced)->toBe([]);
 });
 
@@ -3072,7 +3050,7 @@ it('selects the package set of the named preset without asking what is being bui
     $existing = createTestUser();
 
     artisanCommand('capell:install', [
-        '--preset' => $preset,
+        '--site-type' => $preset,
         '--url' => 'https://hartley.test',
         '--admin-email' => $existing->email,
         '--no-interaction' => true,
@@ -3096,7 +3074,7 @@ it('refuses an unknown preset and lists the valid ones before changing anything'
     $fake = bindFakeRunInstallAction();
     $existing = createTestUser();
 
-    artisanCommand('capell:install', ['--preset' => 'shopfront', '--admin-email' => $existing->email, '--no-interaction' => true])
+    artisanCommand('capell:install', ['--site-type' => 'shopfront', '--admin-email' => $existing->email, '--no-interaction' => true])
         ->expectsOutputToContain('Unknown install preset "shopfront"')
         ->expectsOutputToContain('Choose one of: site, lean')
         ->assertFailed();
@@ -3111,7 +3089,7 @@ it('lets explicit packages override the preset package set but keeps the preset 
     $existing = createTestUser();
 
     artisanCommand('capell:install', [
-        '--preset' => 'site',
+        '--site-type' => 'site',
         '--packages' => 'capell-app/frontend',
         '--url' => 'https://hartley.test',
         '--admin-email' => $existing->email,
@@ -3301,13 +3279,13 @@ it('rejects every removed install option', function (string $option): void {
     '--clear-cache', '--generate-sitemap', '--install-welcome-route', '--developer-tooling', '--no-boost-install',
 ]);
 
-it('lists only the nine install options in its help', function (): void {
+it('lists only the eleven install options in its help', function (): void {
     $command = Artisan::all()['capell:install'];
     $options = array_keys($command->getDefinition()->getOptions());
     $symfony = array_keys($command->getApplication()?->getDefinition()->getOptions() ?? []);
 
     expect(array_values(array_diff($options, $symfony)))->toEqualCanonicalizing([
-        'preset', 'packages', 'theme', 'site-name', 'url', 'admin-email', 'demo', 'force', 'plan',
+        'site-type', 'packages', 'theme', 'site-name', 'url', 'admin-email', 'demo', 'force', 'plan', 'panel', 'open',
     ]);
 });
 
@@ -3329,13 +3307,13 @@ it('refuses to install unattended over an existing site without --force', functi
     expect($fake->callCount)->toBe(0);
 });
 
-it('asks before deleting an existing site in an interactive install and stops when declined', function (): void {
+it('asks before deleting an existing site in an interactive install and stops when declined', function (array $mode): void {
     setupInstallTest();
     Site::factory()->createOne();
     $fake = bindFakeRunInstallAction();
 
     artisanCommand('capell:install', [
-        '--packages' => 'test',
+        ...$mode,
         '--url' => 'https://example.test',
         '--admin-email' => 'owner@example.test',
     ])
@@ -3345,7 +3323,10 @@ it('asks before deleting an existing site in an interactive install and stops wh
 
     expect($fake->callCount)->toBe(0)
         ->and(Site::query()->count())->toBe(1);
-});
+})->with([
+    'the default install, which has no review confirmation' => [[]],
+    'an install with named packages' => [['--packages' => 'test']],
+]);
 
 it('reinstalls over an existing site unattended with --force', function (): void {
     setupInstallTest();
@@ -3491,3 +3472,35 @@ it('refuses a new --admin-email account when the install adds no Admin to issue 
 
     expect($fake->callCount)->toBe(0);
 });
+
+it('holds the receipt bundle for the packages it installs, and refuses one for another installation before any step', function (string $instance, int $exit): void {
+    setupInstallTest(['test']);
+    $fake = bindFakeRunInstallAction();
+    config()->set('capell.extensions.marketplace_instance_id', 'ddda8b4c-3850-4d20-9cf4-460c9364c413');
+    $receipt = ['receipt_version' => 2, 'composer_name' => 'Vendor/Licensed', 'instance_id' => $instance];
+    $bundle = tempnam(sys_get_temp_dir(), 'capell-receipts-');
+    file_put_contents($bundle, json_encode(['bundle_version' => 1, 'instance_id' => $instance, 'installed_receipts' => [$receipt]], JSON_THROW_ON_ERROR));
+    config()->set('capell.extensions.marketplace_receipts', $bundle);
+    $output = new BufferedOutput;
+
+    $code = Artisan::call('capell:install', [
+        '--packages' => 'test',
+        '--url' => 'https://example.test',
+        '--force' => true,
+        '--admin-email' => 'ci-build@example.test',
+        '--no-interaction' => true,
+    ], $output);
+
+    expect($code)->toBe($exit)
+        ->and($fake->callCount)->toBe($exit === Command::SUCCESS ? 1 : 0)
+        // Held only, never trusted here: the authorisation check verifies it when vendor/licensed installs.
+        ->and(resolve(InstallReceipts::class)->for('vendor/licensed'))->toBe($exit === Command::SUCCESS ? $receipt : null);
+    if ($exit !== Command::SUCCESS) {
+        expect($output->fetch())->toContain('issued for a different installation');
+    }
+
+    unlink($bundle);
+})->with([
+    'this installation' => ['ddda8b4c-3850-4d20-9cf4-460c9364c413', Command::SUCCESS],
+    'another installation' => ['another-instance', Command::FAILURE],
+]);

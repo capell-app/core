@@ -291,6 +291,16 @@ it('pre-ticks the free Site Discovery package in every suite that publishes a si
         ->and($suite?->preselectedRecommended())->toBe(['capell-app/site-discovery']);
 })->with(['marketing', 'blog', 'product', 'docs', 'agency']);
 
+it('pre-ticks the free page cache in every site type', function (): void {
+    $siteTypes = (new InstallSiteTypes)->siteTypes();
+
+    expect($siteTypes)->toHaveCount(5);
+    foreach ($siteTypes as $siteType) {
+        expect($siteType['recommended'] ?? [])->toHaveKey('capell-app/html-cache')
+            ->and($siteType['optional'] ?? [])->not->toHaveKey('capell-app/html-cache');
+    }
+});
+
 it('reports recommended packages that are neither installed nor downloadable', function (): void {
     useInstallSiteTypes([
         'site' => [
@@ -361,4 +371,16 @@ it('ignores site types a host puts in config or in an override file', function (
     }
 
     expect($keys)->toBe(['marketing', 'blog', 'product', 'docs', 'agency']);
+});
+
+it('installs the layout editor with every site type', function (): void {
+    $siteTypes = resolve(InstallSiteTypes::class)->siteTypes();
+    $bundles = require dirname(__DIR__, 3) . '/resources/install/site-types.php';
+
+    $offered = array_intersect_key($siteTypes, $bundles['site_types']);
+    expect($offered)->toHaveCount(5);
+
+    foreach ($offered as $siteType) {
+        expect($siteType['packages'])->toContain('capell-app/layout-builder');
+    }
 });

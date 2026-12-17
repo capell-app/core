@@ -13,10 +13,12 @@ use Capell\Core\Actions\Install\EnsureDatabaseExistsAction;
 use Capell\Core\Actions\Install\FindTableCollisionsAction;
 use Capell\Core\Actions\Install\GenerateSitemapAction;
 use Capell\Core\Actions\Install\MakeInstallProgressReporterAction;
+use Capell\Core\Actions\Install\OpenInBrowserAction;
 use Capell\Core\Actions\Install\OrchestrateInstallAction;
 use Capell\Core\Actions\Install\PrepareInstallApplicationAction;
 use Capell\Core\Actions\Install\ResolveInstallFirstPageStatusAction;
 use Capell\Core\Actions\Install\ResolveInstallPresetAction;
+use Capell\Core\Actions\Install\ResolveServeCommandAction;
 use Capell\Core\Actions\Install\ResolveTableCollisionsAction;
 use Capell\Core\Actions\Install\RunArtisanCommandAction;
 use Capell\Core\Actions\Install\RunInstallPreflightChecksAction;
@@ -25,6 +27,8 @@ use Capell\Core\Actions\Install\WriteInstallHandoffAction;
 use Capell\Core\Actions\Install\WriteTableConfigurationAction;
 use Capell\Core\Console\Commands\Concerns\DescribesCommandOptions;
 use Capell\Core\Console\Commands\Concerns\HasPackageSelection;
+use Capell\Core\Console\Commands\Concerns\HoldsInstallReceipts;
+use Capell\Core\Console\Commands\Concerns\InstallsIntoEmbeddedPanel;
 use Capell\Core\Console\Commands\Concerns\PromptsWithOptionFallback;
 use Capell\Core\Contracts\AdminPanelUrlResolver;
 use Capell\Core\Contracts\InstallOrchestrationHost;
@@ -38,6 +42,7 @@ use Capell\Core\Data\Install\TableCollisionData;
 use Capell\Core\Data\InstallInputData;
 use Capell\Core\Data\NewUserData;
 use Capell\Core\Data\PackageData;
+use Capell\Core\Enums\Install\InstallMode;
 use Capell\Core\Enums\InstallSkipReason;
 use Capell\Core\Exceptions\UnknownInstallPreset;
 use Capell\Core\Facades\CapellCore;
@@ -96,6 +101,8 @@ class InstallCommand extends Command implements InstallOrchestrationHost
     use AskToStarRepoOnGitHub;
     use DescribesCommandOptions;
     use HasPackageSelection;
+    use HoldsInstallReceipts;
+    use InstallsIntoEmbeddedPanel;
     use PromptsWithOptionFallback;
 
     private const string SIGN_IN_LINK_COMMAND = 'capell:user';
@@ -110,7 +117,7 @@ class InstallCommand extends Command implements InstallOrchestrationHost
 
     /** @var string */
     protected $signature = 'capell:install
-        {--preset= : Site type to start from: its packages and theme (for example marketing, blog or docs). Add --demo for its sample content}
+        {--site-type= : Site type to start from: its packages and theme (for example marketing, blog or docs). Add --demo for its sample content}
         {--packages= : Comma-separated package names to install instead of a site type, or all for every catalogue-visible package}
         {--theme= : Theme key to activate when more than one theme is available}
         {--site-name= : Name of the site (defaults to APP_NAME)}
@@ -119,6 +126,8 @@ class InstallCommand extends Command implements InstallOrchestrationHost
         {--demo : Add sample content: one site in the application language}
         {--force : Delete all tables and data, then install, without asking. Refused when APP_ENV is production}
         {--plan : Print the install plan and exit without changing anything}
+        {--panel= : Install into this existing Filament panel (panel ID, class or provider file) without changing its User model, roles, theme or home page. Needs --admin-email of an existing account}
+        {--open : When the install finishes on a local address, start the site and open it in your browser signed in}
     ';
 
     /** @var string */
@@ -155,7 +164,7 @@ class InstallCommand extends Command implements InstallOrchestrationHost
 
     private ?string $presetKey = null;
 
-    /** The install suite the run started from, whether it was chosen at the prompt or named with --preset. */
+    /** The install suite the run started from, whether it was chosen at the prompt or named with --site-type. */
     private ?string $suiteKey = null;
 
     private bool $wizardBooted = false;
@@ -175,6 +184,9 @@ class InstallCommand extends Command implements InstallOrchestrationHost
 
     /** The new administrator whose password the install generated, so the summary ends with a one-time sign-in link. */
     private ?string $signInLinkEmail = null;
+
+    /** @var array{url: string, serve: string}|null */
+    private ?array $openAfterInstall = null;
 
     /** Whether APP_URL is rewritten to the site address: --url names a different one, or the served local address. */
     private bool $writeAppUrl = false;
@@ -198,14 +210,19 @@ class InstallCommand extends Command implements InstallOrchestrationHost
         $this->suiteKey = null;
         $this->manualInstallChanges = [];
         $this->signInLinkEmail = null;
+        $this->openAfterInstall = null;
         $this->writeAppUrl = false;
 
-        $result = $this->runWizard();
+        $result = $this->option('panel') !== null ? $this->runEmbeddedInstall() : $this->runWizard();
 
         if ($result !== CommandAlias::SUCCESS && ! $this->failureExplained) {
             $this->newLine();
             $this->error(__('capell-core::install.failure.unexplained'));
             $this->line(__('capell-core::install.failure.next_action'));
+        }
+
+        if ($result === CommandAlias::SUCCESS && $this->openAfterInstall !== null) {
+            return $this->serveAndOpen($this->openAfterInstall);
         }
 
         return $result;
@@ -300,7 +317,8 @@ class InstallCommand extends Command implements InstallOrchestrationHost
     #[Override]
     public function upgradeFilament(): void
     {
-        if (! $this->getApplication()?->has('filament:upgrade')) {
+        // filament:upgrade republishes Filament's assets into the host's public folder; an embedded install leaves them to the host.
+        if (InstallMode::isEmbedded() || ! $this->getApplication()?->has('filament:upgrade')) {
             return;
         }
 
@@ -356,7 +374,20 @@ class InstallCommand extends Command implements InstallOrchestrationHost
             return;
         }
 
-        resolve(InstallCommandPresenter::class)->outputSummary($handoff, $wroteJson, $this->getOutput(), $this->issueSignInLink(), $this->signInLinkEmail);
+        $signInLink = $this->issueSignInLink();
+        resolve(InstallCommandPresenter::class)->outputSummary($handoff, $wroteJson, $this->getOutput(), $signInLink, $this->signInLinkEmail);
+
+        $serveCommand = $handoff->status === 'completed' ? ResolveServeCommandAction::run($handoff->urls['public'] ?? null) : null;
+        $openUrl = $signInLink ?? $this->installAdminUrl();
+        if (is_string($serveCommand) && is_string($openUrl) && $this->option('open') && $this->input->isInteractive()) {
+            $this->openAfterInstall = ['url' => $openUrl, 'serve' => $serveCommand];
+
+            return;
+        }
+
+        if ($serveCommand !== null) {
+            $this->line((string) __('capell-core::install.handoff.serve', ['command' => $serveCommand]));
+        }
     }
 
     protected function shouldInstallAllPackages(): bool
@@ -735,7 +766,7 @@ class InstallCommand extends Command implements InstallOrchestrationHost
         $this->outputPlan($inputData, collapse: true);
         $this->outputFreshInstallWarning($inputData);
 
-        if (! $this->reviewInstallation()) {
+        if (! $this->basicInstall && ! $this->reviewInstallation()) {
             foreach ($originalTableConfig as $key => $value) {
                 config()->set($key, $value);
             }
@@ -769,6 +800,20 @@ class InstallCommand extends Command implements InstallOrchestrationHost
             runNpmBuild: $runNpmBuild,
             cachesToClear: $cachesToClear,
         );
+    }
+
+    /** @param array{url: string, serve: string} $target */
+    private function serveAndOpen(array $target): int
+    {
+        // Held until the server stops, so the browser helper is not killed before it has opened the page.
+        $browser = OpenInBrowserAction::run($target['url']);
+        preg_match('/--port=(\d+)/', $target['serve'], $matches);
+
+        try {
+            return $this->call('serve', ['--port' => $matches[1] ?? '8000']);
+        } finally {
+            unset($browser);
+        }
     }
 
     /**
@@ -1206,6 +1251,15 @@ class InstallCommand extends Command implements InstallOrchestrationHost
             ]);
         }
 
+        // Before any work, so a bundle for another installation stops the install with nothing changed.
+        $receiptsError = $this->option('plan') ? null : $this->holdInstallReceipts();
+        if ($receiptsError !== null) {
+            $this->failureExplained = true;
+            $this->error($receiptsError);
+
+            return CommandAlias::FAILURE;
+        }
+
         $this->applyDefaultSiteTypeForEmailOnlyInstall();
 
         return $this->applyInstallPresetDefaults();
@@ -1402,7 +1456,7 @@ class InstallCommand extends Command implements InstallOrchestrationHost
         $alreadyDecided = filled($this->option('packages'))
             || $this->option('plan')
             || $this->shouldUseFreshDemoDefaults()
-            || filled($this->option('preset'))
+            || filled($this->option('site-type'))
             || $this->optionWasProvidedOnCommandLine('packages');
 
         if ($alreadyDecided || ! $this->input->isInteractive()) {
@@ -1423,7 +1477,7 @@ class InstallCommand extends Command implements InstallOrchestrationHost
     }
 
     /**
-     * Turn a suite selection, whether answered at the prompt or named with --preset, into the
+     * Turn a suite selection, whether answered at the prompt or named with --site-type, into the
      * package and theme settings the rest of the flow reads. Unregistered,
      * non-core extensions cannot go through --packages, so they join the Composer downloads.
      */
@@ -1454,13 +1508,13 @@ class InstallCommand extends Command implements InstallOrchestrationHost
     }
 
     /**
-     * --preset=<name> answers "What are you building?" without asking. It supplies the same
+     * --site-type=<name> answers "What are you building?" without asking. It supplies the same
      * packages and theme as that answer; --packages and --theme given on the command line still win.
      * Sample content is added only with --demo.
      */
     private function applyInstallPresetDefaults(): ?int
     {
-        $key = $this->option('preset');
+        $key = $this->option('site-type');
 
         if (! is_string($key) || trim($key) === '') {
             return null;
@@ -1498,14 +1552,14 @@ class InstallCommand extends Command implements InstallOrchestrationHost
             return;
         }
 
-        foreach (['preset', 'packages'] as $option) {
+        foreach (['site-type', 'packages'] as $option) {
             if ($this->option($option) || $this->optionWasProvidedOnCommandLine($option)) {
                 return;
             }
         }
 
         if (resolve(InstallRecommendationRepository::class)->find(InstallSuitePrompter::DEFAULT_SUITE_KEY) !== null) {
-            $this->input->setOption('preset', InstallSuitePrompter::DEFAULT_SUITE_KEY);
+            $this->input->setOption('site-type', InstallSuitePrompter::DEFAULT_SUITE_KEY);
         }
     }
 
