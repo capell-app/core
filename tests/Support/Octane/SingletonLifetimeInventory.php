@@ -32,6 +32,7 @@ use Capell\Admin\Support\Notifications\AdminNotificationGroupRegistry;
 use Capell\Admin\Support\Pages\ResourcePageViewRegistry;
 use Capell\Admin\Support\Reports\ReportRegistry;
 use Capell\Admin\Support\UserMenu\UserMenuItemRegistry;
+use Capell\Admin\Support\Users\AccountQuestionMemo;
 use Capell\Admin\Support\Widgets\WidgetDiscovery;
 use Capell\Admin\Support\Workspace\AdminWorkspaceRegistry;
 use Capell\Core\Actions\DemoPackageAction;
@@ -78,6 +79,7 @@ use Capell\Core\Support\Packages\PackageSurfaceRegistrar;
 use Capell\Core\Support\Presentation\PresentationPresetRegistry;
 use Capell\Core\Support\Privacy\PrivacySubjectRegistry;
 use Capell\Core\Support\PublicRead\PublicPageReadEligibilityRegistry;
+use Capell\Core\Support\PublicRead\PublicPageTextRegistry;
 use Capell\Core\Support\PublicRead\PublicReadWithdrawalSteps;
 use Capell\Core\Support\Publishing\PublicationReadinessRegistry;
 use Capell\Core\Support\Publishing\ScheduledPublicationRegistry;
@@ -200,6 +202,7 @@ final class SingletonLifetimeInventory
             SettingsSchemaRegistry::class => self::boot('Settings schemas and metadata are package boot registrations.'),
             SiteAccessPolicyRegistry::class => self::boot('Site access policy providers are package boot registrations.'),
             PublicPageReadEligibilityRegistry::class => self::boot('Public-read eligibility contributors are package registrations; decisions are read per call, never cached.'),
+            PublicPageTextRegistry::class => self::boot("Packages that can hide a page's own text are package registrations; the answer is read per call, never cached."),
             PublicReadWithdrawalSteps::class => self::boot('Public-read withdrawal steps are package boot registrations; each run reads the affected site from its caller.'),
             MetricEventRegistry::class => self::boot('Metric event definitions are package boot registrations.'),
             MetricCollectorRegistry::class => self::boot('Metric collectors are package boot registrations.'),
@@ -283,6 +286,7 @@ final class SingletonLifetimeInventory
     {
         return [
             SiteOwnedHosts::class => 'Site-domain answers live in a WeakMap keyed by the request object and are dropped by the tagged per-operation reset, which also runs before every queued job because a worker keeps one request object for all of them.',
+            AccountQuestionMemo::class => 'The only static is a counter that goes up at every database write, commit, rollback and queued job, and holds no answer. Answers are kept on the request object under the ids of the people asked about, so the next request starts empty; a counter carried over can only make an answer be asked again, never reused.',
             SignalDispatchGuard::class => 'Weak application and fibre keys isolate in-flight reporting; finally releases completed dispatches without retaining request containers.',
             HasModelRelations::class => 'This trait provides a deliberate boot registry shared by every operation.',
             ActivityMaintenanceLock::class => 'The still-held check is set only while run() holds the lock and cleared before it returns or throws, so nothing outlives a rollup or prune or crosses requests.',
