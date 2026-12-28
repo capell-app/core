@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Capell\Core\Actions\Upgrade;
 
+use Capell\Core\Actions\RuntimeRefresh\RestartQueueWorkersAction;
 use Capell\Core\Contracts\UpgradeReporter;
 use Capell\Core\Contracts\UpgradeStepContract;
 use Capell\Core\Contracts\UpgradeTaskContract;
@@ -33,6 +34,9 @@ final class RunCapellUpgradeAction
     public const int UPGRADE_LOCK_SECONDS = 1500;
 
     public const int UPGRADE_LOCKED = 75;
+
+    /** The stored event of a run that ended without recording versions. The version audit reads it. */
+    public const string VERSION_LEDGER_SKIPPED = 'Version ledger phase skipped.';
 
     public function handle(UpgradeRunOptions $options, ?UpgradeReporter $reporter = null): int
     {
@@ -73,6 +77,12 @@ final class RunCapellUpgradeAction
 
         if (! $this->validateForcedStepIds($options->forceStepIds, $io)) {
             return Command::FAILURE;
+        }
+
+        // Workers keep the code they started with. One left from before the upgrade must not run old jobs on new data,
+        // so each ends after its current job, and its process manager starts it again.
+        if (! $options->dryRun) {
+            $this->restartQueueWorkers($io, announce: true);
         }
 
         $doMigrations = ! $options->skipMigrations && ! $options->onlySteps;
@@ -132,11 +142,35 @@ final class RunCapellUpgradeAction
             return Command::FAILURE;
         }
 
+        // Again at the end: a worker that came back during the upgrade started on settings and tables half changed.
+        if (! $options->dryRun) {
+            $this->restartQueueWorkers($io, announce: false);
+        }
+
         $io->newLine();
         $io->stage(UpgradeStage::Complete, 'Upgrade pipeline completed.');
         $io->info($options->dryRun ? 'Dry run complete — no changes were made.' : 'Upgrade complete!');
 
         return Command::SUCCESS;
+    }
+
+    /**
+     * The signal helps; it is not a step. A cache that cannot be written must
+     * not stop an upgrade before it starts, nor fail one that has finished.
+     */
+    private function restartQueueWorkers(UpgradePipelineIo $io, bool $announce): void
+    {
+        try {
+            RestartQueueWorkersAction::run();
+        } catch (Throwable $throwable) {
+            $io->warn('Queue workers could not be told to restart: ' . $throwable->getMessage() . ' Restart them yourself when the upgrade has ended.');
+
+            return;
+        }
+
+        if ($announce) {
+            $io->info('Queue workers were told to stop after their current job. Supervisor, systemd or Horizon starts them again with the new code; start a worker you run by hand again yourself.');
+        }
     }
 
     private function printHeader(UpgradeRunOptions $options, UpgradePipelineIo $io): void
@@ -291,6 +325,7 @@ final class RunCapellUpgradeAction
             $io->line(sprintf('  Running: %s', $step->label()));
             $result = RunUpgradeStepAction::run($step, $plan->context, force: $force);
 
+            $this->showNotes($plan, $io);
             $status = UpgradeStepStatus::tryFrom($result->status);
 
             match ($status) {
@@ -407,10 +442,7 @@ final class RunCapellUpgradeAction
                 return false;
             }
 
-            foreach ($plan->context->takeNotes() as $note) {
-                $io->line('    ' . $note);
-            }
-
+            $this->showNotes($plan, $io);
             $io->line('    <fg=green>✓ Done</>');
         }
 
@@ -419,6 +451,13 @@ final class RunCapellUpgradeAction
         }
 
         return true;
+    }
+
+    private function showNotes(UpgradePlanData $plan, UpgradePipelineIo $io): void
+    {
+        foreach ($plan->context->takeNotes() as $note) {
+            $io->line('    ' . $note);
+        }
     }
 
     private function runPerPackageUpgradeCommandsPhase(UpgradePipelineIo $io): bool
@@ -510,7 +549,7 @@ final class RunCapellUpgradeAction
 
     private function skipVersionLedger(string $reason, UpgradePipelineIo $io): void
     {
-        $io->stage(UpgradeStage::VersionLedger, 'Version ledger phase skipped.');
+        $io->stage(UpgradeStage::VersionLedger, self::VERSION_LEDGER_SKIPPED);
         $io->line('<fg=blue;options=bold>Phase 5: Record versions</>');
         $io->line(sprintf('  %s', $reason));
         $io->newLine();

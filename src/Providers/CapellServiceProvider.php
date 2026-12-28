@@ -14,6 +14,7 @@ use Capell\Core\Actions\HostMonitor\CatchUpDeferredTasksAction;
 use Capell\Core\Actions\HostMonitor\PruneHostLoadRollupsAction;
 use Capell\Core\Actions\HostMonitor\RecordHostSampleAction;
 use Capell\Core\Actions\HostMonitor\RollUpHostLoadAction;
+use Capell\Core\Actions\Notifications\StoreNotificationDataAsJsonAction;
 use Capell\Core\Actions\RegisterModelMorphMapAction;
 use Capell\Core\Actions\ResolvePublicPageableMorphTypesAction;
 use Capell\Core\Actions\Translations\HydratePageLanguagesAction;
@@ -63,12 +64,14 @@ use Capell\Core\Console\Commands\PruneBackupsCommand;
 use Capell\Core\Console\Commands\PruneEditorScratchDraftsCommand;
 use Capell\Core\Console\Commands\PruneMetricDailyRollupsCommand;
 use Capell\Core\Console\Commands\PublishComponentsCommand;
+use Capell\Core\Console\Commands\PublishExtensionFilesCommand;
 use Capell\Core\Console\Commands\PublishMigrationsCommand;
 use Capell\Core\Console\Commands\PurgeSoftDeletedMediaCommand;
 use Capell\Core\Console\Commands\ReconcilePublicReadProjectionsCommand;
 use Capell\Core\Console\Commands\ReconcileSitePublicationMilestonesCommand;
 use Capell\Core\Console\Commands\ReleaseExtensionQuarantineCommand;
 use Capell\Core\Console\Commands\RepairLinkedVideoMediaCommand;
+use Capell\Core\Console\Commands\RepairPageTreeCommand;
 use Capell\Core\Console\Commands\ReplayInboundWebhookEventCommand;
 use Capell\Core\Console\Commands\RestoreBackupCommand;
 use Capell\Core\Console\Commands\RollbackCommand;
@@ -134,7 +137,9 @@ use Capell\Core\Facades\CapellCore;
 use Capell\Core\Http\Middleware\CapPublicReadResponseCaching;
 use Capell\Core\Http\Middleware\DeprecatedHttpSurface;
 use Capell\Core\Http\Middleware\EnsureMultiNodeUploadsUseSharedStorage;
+use Capell\Core\Listeners\ApproveReviewOnPublication;
 use Capell\Core\Listeners\CreateRedirectsForChangedPageUrls;
+use Capell\Core\Listeners\DeletePublicFilesAfterPackageRemoval;
 use Capell\Core\Listeners\FailHealthRouteWhenPackageCacheIsStale;
 use Capell\Core\Listeners\PageTranslationCreatingListener;
 use Capell\Core\Listeners\PageTranslationDeletedListener;
@@ -143,6 +148,7 @@ use Capell\Core\Listeners\PageTranslationSavingListener;
 use Capell\Core\Listeners\RebuildContentGraphOnPageRollbackSubscriber;
 use Capell\Core\Listeners\RebuildPackageCacheAfterPackageDiscovery;
 use Capell\Core\Listeners\RecordFirstSignIn;
+use Capell\Core\Listeners\RecordInstallationAfterPackageDiscovery;
 use Capell\Core\Listeners\RecordLastSignIn;
 use Capell\Core\Listeners\RecordSitePublishedOnHomePagePublication;
 use Capell\Core\Listeners\RecordSitePublishedOnHomePageSave;
@@ -166,6 +172,7 @@ use Capell\Core\Models\MetricCollectionRun;
 use Capell\Core\Models\MetricDailyRollup;
 use Capell\Core\Models\MetricEvent;
 use Capell\Core\Models\Page;
+use Capell\Core\Models\PageDraft;
 use Capell\Core\Models\PageRoleRestriction;
 use Capell\Core\Models\PageUrl;
 use Capell\Core\Models\PropertyDefinition;
@@ -180,6 +187,7 @@ use Capell\Core\Octane\Resettable;
 use Capell\Core\Settings\CoreSettings;
 use Capell\Core\Support\Activity\ActivityMaintenanceLock;
 use Capell\Core\Support\Activity\DefaultActivitySettingsReader;
+use Capell\Core\Support\Assets\FinishedStylesheetRegistry;
 use Capell\Core\Support\Assets\VendorAssetConditionRegistry;
 use Capell\Core\Support\Backup\DatabaseBackupDriverRegistry;
 use Capell\Core\Support\Backup\Drivers\MySqlDatabaseBackupDriver;
@@ -190,10 +198,12 @@ use Capell\Core\Support\BlueprintSubjectRegistry;
 use Capell\Core\Support\Bootstrap\EventSourcingBootstrapper;
 use Capell\Core\Support\Bootstrap\PackageRegistryBootstrapper;
 use Capell\Core\Support\Bootstrap\SettingsBootstrapper;
+use Capell\Core\Support\Cache\AfterSave;
 use Capell\Core\Support\Cache\CacheDependencyRegistry;
 use Capell\Core\Support\Cache\CapellCacheManager;
 use Capell\Core\Support\Cache\PublicReadRequestMemo;
 use Capell\Core\Support\Cache\ResilientDataStructureCache;
+use Capell\Core\Support\Cache\UnfinishedClearings;
 use Capell\Core\Support\Capabilities\CapabilityRegistry;
 use Capell\Core\Support\CapellCoreManager;
 use Capell\Core\Support\Components\ComponentRegistry;
@@ -213,14 +223,18 @@ use Capell\Core\Support\Database\Platforms\MySqlDatabasePlatform;
 use Capell\Core\Support\Database\Platforms\PostgresDatabasePlatform;
 use Capell\Core\Support\Database\Platforms\SqliteDatabasePlatform;
 use Capell\Core\Support\Database\RuntimeSchemaState;
+use Capell\Core\Support\Database\UndoneTransactions;
 use Capell\Core\Support\Diagnostics\QueueHeartbeat;
 use Capell\Core\Support\Diagnostics\SchedulerHeartbeat;
 use Capell\Core\Support\Extensions\Deprecations;
 use Capell\Core\Support\Extensions\ExtensionContributionReceiptRegistry;
+use Capell\Core\Support\Extensions\ExtensionLifecycleRepository;
 use Capell\Core\Support\Extensions\ExtensionOrderingAudit;
 use Capell\Core\Support\FirstRun\GuidedSetupStateMemo;
 use Capell\Core\Support\Health\ActivityMaintenanceLockHealthCheck;
 use Capell\Core\Support\Health\DiskCapacityHealthCheck;
+use Capell\Core\Support\Health\ExtensionFilesHealthCheck;
+use Capell\Core\Support\Health\ExtensionSetupHealthCheck;
 use Capell\Core\Support\Health\HealthCheckRegistry;
 use Capell\Core\Support\Health\PackageCacheHealthCheck;
 use Capell\Core\Support\HostMonitor\DeferrableTaskPolicy;
@@ -229,11 +243,13 @@ use Capell\Core\Support\HostMonitor\LocalHostMetricsSource;
 use Capell\Core\Support\HostMonitor\LocalServerSettingsReader;
 use Capell\Core\Support\HostMonitor\SchedulerRunRecorder;
 use Capell\Core\Support\Http\ProcessHostAddressResolver;
+use Capell\Core\Support\Install\ApplicationInstallation;
 use Capell\Core\Support\Install\InstallPatchRegistry;
 use Capell\Core\Support\Install\Patches\CoreInstallPatches;
 use Capell\Core\Support\Install\UnavailableAdminPanelUrlResolver;
 use Capell\Core\Support\Links\LinkableContentRegistry;
 use Capell\Core\Support\Links\PageLinkableContentProvider;
+use Capell\Core\Support\Locale\LanguageFallback;
 use Capell\Core\Support\Makers\BuiltIn\ActionMaker;
 use Capell\Core\Support\Makers\BuiltIn\AssetBladeComponentMaker;
 use Capell\Core\Support\Makers\BuiltIn\BlueprintMaker;
@@ -268,13 +284,17 @@ use Capell\Core\Support\Models\ModelInterceptorRegistry;
 use Capell\Core\Support\OutboundEventRegistry;
 use Capell\Core\Support\PackageRegistry\CapellPackageRegistry;
 use Capell\Core\Support\PackageRegistry\PackageCacheFreshness;
+use Capell\Core\Support\PackageRegistry\UnloadablePackages;
 use Capell\Core\Support\Packages\AbstractPackageServiceProvider;
 use Capell\Core\Support\Packages\ExtensionQuarantineGate;
 use Capell\Core\Support\Packages\InstalledRuntimeLifecycle;
 use Capell\Core\Support\Packages\PackageSurfaceRegistrar;
+use Capell\Core\Support\Permissions\AccessReadMemo;
 use Capell\Core\Support\Permissions\EmbeddedAbilityGate;
 use Capell\Core\Support\Permissions\EmbeddedUserAccess;
+use Capell\Core\Support\Permissions\EmbeddedUserQuestions;
 use Capell\Core\Support\Permissions\GlobalAdminRequestState;
+use Capell\Core\Support\Permissions\LaravelPolicyNames;
 use Capell\Core\Support\Permissions\NoRoleTemplatePermissions;
 use Capell\Core\Support\Permissions\TraitUserAccess;
 use Capell\Core\Support\Plugins\PluginPackagesFetcher;
@@ -291,6 +311,7 @@ use Capell\Core\Support\ProjectBuild\ProjectBuildArtifactHandlerRegistry;
 use Capell\Core\Support\ProjectBuild\ProjectBuildManifestMigrationRegistry;
 use Capell\Core\Support\ProjectBuild\SiteSpecProjectBuildArtifactHandler;
 use Capell\Core\Support\Properties\PropertyBreachReports;
+use Capell\Core\Support\PublicRead\PublicListingRegistry;
 use Capell\Core\Support\PublicRead\PublicPageReadEligibilityRegistry;
 use Capell\Core\Support\PublicRead\PublicPageTextFailures;
 use Capell\Core\Support\PublicRead\PublicPageTextRegistry;
@@ -337,7 +358,11 @@ use Capell\Core\Support\Themes\LayoutViewRegistry;
 use Capell\Core\Support\Themes\ThemeChromeRegistry;
 use Capell\Core\Support\Themes\ThemeInstallDefaultsRegistry;
 use Capell\Core\Support\Upgrade\IndexPropertyValueReferencesUpgradeStep;
+use Capell\Core\Support\Upgrade\LiftGuidedSetupHiddenMarksUpgradeStep;
+use Capell\Core\Support\Upgrade\PutExtensionFilesInPlaceUpgradeTask;
 use Capell\Core\Support\Upgrade\RecordPublishedSitesUpgradeStep;
+use Capell\Core\Support\Upgrade\RenameStoredPeopleUpgradeTask;
+use Capell\Core\Support\Upgrade\RepairPageTreeUpgradeStep;
 use Capell\Core\Support\Url\PageUrlRewriteContext;
 use Capell\Core\ThemeStudio\Assets\ThemeTokenStore;
 use Capell\Core\ThemeStudio\Contracts\ThemeRuntimeSettings;
@@ -367,6 +392,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Events\MigrationsEnded;
 use Illuminate\Database\Events\QueryExecuted;
+use Illuminate\Database\Events\TransactionCommitted;
 use Illuminate\Database\Schema\Blueprint as SchemaBlueprint;
 use Illuminate\Filesystem\Filesystem;
 use Illuminate\Foundation\Events\DiagnosingHealth;
@@ -375,6 +401,7 @@ use Illuminate\Foundation\Http\Kernel as HttpKernel;
 use Illuminate\Queue\Events\JobProcessing;
 use Illuminate\Queue\Jobs\SyncJob;
 use Illuminate\Routing\Router;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\View;
@@ -385,6 +412,7 @@ use Override;
 use Spatie\LaravelData\Support\Caching\DataStructureCache;
 use Spatie\LaravelPackageTools\Package;
 use Spatie\MediaLibrary\MediaCollections\FileAdder;
+use Spatie\MediaLibrary\MediaCollections\Models\Observers\MediaObserver;
 use Spatie\MediaLibrary\MediaLibraryServiceProvider;
 use Spatie\Permission\Models\Role;
 use Throwable;
@@ -407,9 +435,11 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
             CapellCoreManager::class,
             static fn (): CapellCoreManager => $coreManager,
         );
+        $this->app->singletonIf(ApplicationInstallation::class);
         $this->app->singleton(TableName::class);
         $this->app->singleton(MigrationRootRegistry::class);
         $this->app->singleton(ComponentRegistry::class);
+        $this->app->singleton(FinishedStylesheetRegistry::class);
         $this->app->singleton(ExtensionQuarantineGate::class);
         $this->app->tag([ExtensionQuarantineGate::class], Resettable::TAG);
         $this->app->alias(CapellCoreManager::class, 'capell-admin');
@@ -425,9 +455,14 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
             $app->make(Filesystem::class),
             $app->basePath(),
             $app->bootstrapPath('cache'),
+            UnloadablePackages::of($app),
         ));
         Event::listen(DiagnosingHealth::class, FailHealthRouteWhenPackageCacheIsStale::class);
         Event::listen(QueryExecuted::class, GlobalAdminRequestState::recordWrite(...));
+        $this->app->singleton(AccessReadMemo::class);
+        $this->app->tag([AccessReadMemo::class], Resettable::TAG);
+        AccessReadMemo::watch($this->app->make(Dispatcher::class));
+        UndoneTransactions::watch($this->app->make(Dispatcher::class), $this->app->resolved('db') ? DB::getConnections() : []);
         // A write anywhere may change a memoised page lookup; forget them all.
         Event::listen(['eloquent.saved: *', 'eloquent.deleted: *', 'eloquent.restored: *'], static function (): void {
             if (app()->resolved(PublicReadRequestMemo::class)) {
@@ -446,6 +481,18 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
                 resolve(CapellCacheManager::class)->flushLocalCache();
             }
         });
+        $this->app->scoped(StoreNotificationDataAsJsonAction::class);
+        $ownConnection = config('database.default');
+        Event::listen(MigrationsEnded::class, static function (MigrationsEnded $event) use ($ownConnection): void {
+            // `migrate --database=other` makes the other connection the default while it runs.
+            // With a direct connection beside a pooled one, Laravel migrates on `<name>::direct`.
+            $migrating = resolve('migrator')->getConnection();
+            $isOwnConnection = $migrating === null || Str::before($migrating, '::') === $ownConnection;
+
+            if ($event->method === 'up' && $isOwnConnection && ! ($event->options['pretend'] ?? false)) {
+                StoreNotificationDataAsJsonAction::run();
+            }
+        });
         $this->app->scoped(ProjectBuildArtifactHandlerRegistry::class);
         $this->app->scoped(ProjectBuildManifestMigrationRegistry::class);
         $this->app->tag([SiteSpecProjectBuildArtifactHandler::class], ProjectBuildArtifactHandler::TAG);
@@ -461,10 +508,21 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
         // `backup` and `redirects` were Capell's config keys before they were prefixed.
         LegacyConfigFallback::carryRenamedKeys($this->app->make(Repository::class));
 
-        config(['media-library.media_model' => Media::class]);
-        // Every media-library write resolves its adder here, so imports, packages and
-        // forged requests meet the same upload content policy as the admin forms.
-        $this->app->bind(FileAdder::class, GuardedFileAdder::class);
+        $installation = $this->app->make(ApplicationInstallation::class);
+        $installedAtStart = $installation->isInstalled();
+        // Capell's media model reads a column the install adds, so until then the application keeps its own.
+        $installation->whenInstalled(function () use ($installedAtStart): void {
+            config(['media-library.media_model' => Media::class]);
+            // Every media-library write resolves its adder here, so imports, packages and
+            // forged requests meet the same upload content policy as the admin forms.
+            $this->app->bind(FileAdder::class, GuardedFileAdder::class);
+
+            // The media library has started by then, and watches the application's own model only.
+            if (! $installedAtStart) {
+                Media::observe($this->app->make(config('media-library.media_observer', MediaObserver::class)));
+            }
+        });
+
         if (config('capell.database.external_tables.tags', 'tags') !== 'tags'
             && InstalledVersions::isInstalled('spatie/laravel-tags')
             && config('tags.tag_model', TableName::SPATIE_TAG_MODEL) === TableName::SPATIE_TAG_MODEL) {
@@ -481,14 +539,21 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
 
     public function bootingPackage(): void
     {
-        $this->loadRoutesFrom(__DIR__ . '/../../routes/reporting.php');
-
         $this
             ->registerPublishCommands()
             ->registerAboutInfo('capell-app/core')
-            ->registerMorphMap()
-            ->registerPageVariationMorphAliases()
-            ->registerGatePolicyGuesser()
+            ->keepInstallationRecordTrue();
+
+        // Until Capell is installed, the application keeps its own routes, type names and policies.
+        $this->app->make(ApplicationInstallation::class)->whenInstalled(function (): void {
+            $this->loadRoutesFrom(__DIR__ . '/../../routes/reporting.php');
+            $this
+                ->registerMorphMap()
+                ->registerPageVariationMorphAliases()
+                ->registerGatePolicyGuesser();
+        });
+
+        $this
             ->registerEmbeddedAbilityGate()
             ->registerTranslationEvents()
             ->bootEventSourcing();
@@ -504,7 +569,9 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
             return;
         }
 
+        Event::listen(CommandFinished::class, RecordInstallationAfterPackageDiscovery::class);
         Event::listen(CommandFinished::class, RebuildPackageCacheAfterPackageDiscovery::class);
+        Event::listen(CommandFinished::class, DeletePublicFilesAfterPackageRemoval::class);
 
         $package->hasCommands([
             AgentDoctorCommand::class,
@@ -535,6 +602,7 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
             ExportSiteSpecCommand::class,
             ImportSiteSpecCommand::class,
             InstallExtensionCommand::class,
+            PublishExtensionFilesCommand::class,
             ImportMarketplaceReceiptsCommand::class,
             UninstallExtensionCommand::class,
             InstallCommand::class,
@@ -566,6 +634,7 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
             ThemeDoctorCommand::class,
             AuditStoredMediaUploadsCommand::class,
             RepairLinkedVideoMediaCommand::class,
+            RepairPageTreeCommand::class,
             PurgeSoftDeletedMediaCommand::class,
             PublishComponentsCommand::class,
             PublishMigrationsCommand::class,
@@ -578,8 +647,11 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
     #[Override]
     public function packageRegistered(): void
     {
+        LanguageFallback::register($this->app);
+
         // Protected providers need the merged Marketplace instance configuration at first registration.
         $this->app->make(PackageRegistryBootstrapper::class)->bootstrap();
+        $this->app->booted(static fn (Application $app) => $app->make(PackageCacheFreshness::class)->reportLeftOut());
 
         $this
             ->registerPublicationTransitions()
@@ -635,11 +707,16 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
         );
 
         Event::listen(PublicationTransitioned::class, RecordSitePublishedOnHomePagePublication::class);
+        Event::listen(PublicationTransitioned::class, ApproveReviewOnPublication::class);
         Event::listen(PageSaved::class, RecordSitePublishedOnHomePageSave::class);
         Event::listen(Login::class, RecordFirstSignIn::class);
         Event::listen(Login::class, RecordLastSignIn::class);
         // Sites that were live before go-live dates were recorded.
-        $this->app->tag([RecordPublishedSitesUpgradeStep::class], 'capell.upgrade-steps');
+        $this->app->tag([RecordPublishedSitesUpgradeStep::class, LiftGuidedSetupHiddenMarksUpgradeStep::class], 'capell.upgrade-steps');
+        $this->app->tag([RenameStoredPeopleUpgradeTask::class], 'capell.upgrade-tasks');
+        // Page trees damaged before changes to them took turns.
+        $this->app->tag([RepairPageTreeUpgradeStep::class], 'capell.upgrade-steps');
+        $this->app->tag([PutExtensionFilesInPlaceUpgradeTask::class], 'capell.upgrade-tasks');
         $this->app->tag([AiProvenancePageStateContributor::class], PageStateContributor::TAG);
 
         return $this;
@@ -760,13 +837,43 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
         return $this;
     }
 
+    private function keepInstallationRecordTrue(): self
+    {
+        Event::listen(MigrationsEnded::class, static function (): void {
+            resolve(ApplicationInstallation::class)->checkDatabase();
+        });
+
+        // The install begins the installation itself, once it knows which panel it goes into.
+        Event::listen(CommandStarting::class, static function (CommandStarting $event): void {
+            if (str_starts_with($event->command, 'capell:') && $event->command !== 'capell:install') {
+                resolve(ApplicationInstallation::class)->runWaiting();
+            }
+        });
+
+        if (! $this->app->runningInConsole()) {
+            $this->app->terminating(static function (): void {
+                resolve(ApplicationInstallation::class)->checkAgain();
+            });
+        }
+
+        return $this;
+    }
+
     private function registerMorphMap(): self
     {
         // Role activity already stores FQCNs; subject queries must use that same type.
-        $morphMap = [Role::class => Role::class];
+        // A picture of a draft is a file of the draft.
+        $morphMap = [Role::class => Role::class, 'page_draft' => PageDraft::class];
 
         foreach (CapellCore::getModels() as $name => $modelClass) {
             $morphMap[Str::snake($name)] = $modelClass;
+        }
+
+        if (InstallMode::isEmbedded()) {
+            // The application's own models keep the names its tables already store them under.
+            RegisterModelMorphMapAction::run($morphMap);
+
+            return $this;
         }
 
         $userModel = config('auth.providers.users.model');
@@ -787,9 +894,20 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
 
     private function registerGatePolicyGuesser(): self
     {
-        Gate::guessPolicyNamesUsing(
-            fn (string $modelClass): string => 'App\\Policies\\' . class_basename($modelClass) . 'Policy',
-        );
+        $capellGuess = static fn (string $modelClass): string => 'App\\Policies\\' . class_basename($modelClass) . 'Policy';
+
+        // An application may keep its policies in folders, as Laravel lets it. Laravel's places for a package's
+        // model hold the package's own policy: one the owner wrote for that model goes before it. Inside a panel
+        // of the application's own, a policy of that name may be for its own model, so it has to name the package's.
+        Gate::guessPolicyNamesUsing(static function (string $modelClass) use ($capellGuess): array {
+            $owners = $capellGuess($modelClass);
+            $ownersFirst = ! str_starts_with($modelClass, 'App\\')
+                && (! InstallMode::isEmbedded() || LaravelPolicyNames::policyNamesModel($owners, $modelClass));
+
+            return $ownersFirst
+                ? [$owners, ...LaravelPolicyNames::for($modelClass)]
+                : [...LaravelPolicyNames::for($modelClass), $owners];
+        });
 
         return $this;
     }
@@ -798,6 +916,7 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
     {
         if (InstallMode::isEmbedded()) {
             EmbeddedAbilityGate::register(Gate::getFacadeRoot());
+            EmbeddedUserQuestions::register();
         }
 
         return $this;
@@ -840,6 +959,15 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
         );
 
         $this->app->singleton(CapellCacheManager::class);
+        $this->app->singleton(UnfinishedClearings::class);
+        $this->app->singleton(AfterSave::class);
+        $this->app->tag([AfterSave::class, UnfinishedClearings::class], Resettable::TAG);
+        // Fired once everything that waited for the commit has run.
+        Event::listen(TransactionCommitted::class, function (): void {
+            if ($this->app->resolved(UnfinishedClearings::class)) {
+                $this->app->make(UnfinishedClearings::class)->removeDone();
+            }
+        });
         // Data structures are cached in the configured store, which on a fresh install is a database
         // table the migrations have not created yet. Read it as a miss rather than abort the install.
         $this->app->extend(
@@ -939,11 +1067,14 @@ class CapellServiceProvider extends AbstractPackageServiceProvider
             ));
             $registry->register(new ActivityMaintenanceLockHealthCheck(resolve(ActivityMaintenanceLock::class)));
             $registry->register(new PackageCacheHealthCheck($this->app));
+            $registry->register(new ExtensionFilesHealthCheck($this->app));
+            $registry->register(new ExtensionSetupHealthCheck(resolve(ExtensionLifecycleRepository::class)));
         });
         $this->app->singleton(PresentationPresetRegistry::class);
         $this->app->singleton(VendorAssetConditionRegistry::class);
         $this->app->singleton(SiteAccessPolicyRegistry::class);
         $this->app->singleton(PublicPageReadEligibilityRegistry::class);
+        $this->app->singleton(PublicListingRegistry::class);
         $this->app->singleton(PublicPageTextRegistry::class);
         $this->app->scoped(PublicPageTextFailures::class);
         $this->app->singleton(PublicReadWithdrawalSteps::class);

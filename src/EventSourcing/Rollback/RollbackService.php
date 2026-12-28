@@ -4,17 +4,25 @@ declare(strict_types=1);
 
 namespace Capell\Core\EventSourcing\Rollback;
 
+use Capell\Core\Contracts\Publishing\SchedulesPublication;
 use Capell\Core\Events\FrontendSurrogateKeysInvalidated;
+use Capell\Core\EventSourcing\Aggregates\CapellAggregateRoot;
 use Capell\Core\EventSourcing\Contracts\CarriesAggregateState;
 use Capell\Core\EventSourcing\Contracts\CarriesRollbackOrigin;
 use Capell\Core\EventSourcing\Contracts\EventSourced;
 use Capell\Core\EventSourcing\Exceptions\EventSourcingException;
 use Capell\Core\EventSourcing\Exceptions\RollbackBlocked;
+use Capell\Core\EventSourcing\Rollback\Support\RestorableState;
 use Capell\Core\EventSourcing\Rollback\Support\StateDiffer;
+use Capell\Core\EventSourcing\Serializers\PageStateSerializer;
+use Capell\Core\EventSourcing\Support\PageVersionContext;
 use Capell\Core\Exceptions\PageUrlCollisionException;
 use Capell\Core\Models\Page;
 use Capell\Core\Support\Publishing\PageReviewGuard;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\SoftDeletingScope;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 use Spatie\EventSourcing\StoredEvents\Models\EloquentStoredEvent;
 use Spatie\EventSourcing\StoredEvents\Repositories\StoredEventRepository;
@@ -26,6 +34,9 @@ use Throwable;
  * version *without writing*, build a preview (diff + validation), and — only on
  * explicit apply — restore the owned relations and record the rollback as a new
  * forward event. History is never rewritten.
+ *
+ * A record is read and written in its own workspace, and a version brings back
+ * only what {@see RestorableState} says it can.
  */
 final class RollbackService
 {
@@ -37,59 +48,53 @@ final class RollbackService
 
     public function buildPreview(Model&EventSourced $model, int $toVersion): RollbackPreviewData
     {
-        $targetState = $this->targetStateAt($model->aggregateUuid(), $toVersion);
-        $currentState = $model->eventSourcedSerializer()->capture($model);
+        return PageReviewGuard::runInRecordContext($model, function () use ($model, $toVersion): RollbackPreviewData {
+            $recorded = $this->recordedStateAt($model->aggregateUuid(), $toVersion);
+            $currentState = $model->eventSourcedSerializer()->capture($model);
+            $restorable = RestorableState::of(
+                $recorded['state'],
+                $currentState,
+                recordedIn: $recorded['workspaceId'],
+                ownWorkspace: (int) ($model->getAttributes()['workspace_id'] ?? 0),
+            );
+            $serializer = $model->eventSourcedSerializer();
+            [$targetState, $limits] = $serializer instanceof PageStateSerializer && $model instanceof Page
+                ? $serializer->restorable($model, $restorable->state)
+                : [$restorable->state, []];
 
-        return new RollbackPreviewData(
-            toVersion: $toVersion,
-            currentVersion: $this->currentVersion($model->aggregateUuid()),
-            fields: $this->diffStates($currentState, $targetState),
-            issues: $this->validate($model, $targetState),
-            targetState: $targetState,
-        );
+            return new RollbackPreviewData(
+                toVersion: $toVersion,
+                currentVersion: $this->currentVersion($model->aggregateUuid()),
+                fields: $this->diffStates($currentState, $targetState),
+                issues: [
+                    ...($recorded['isRestorable'] ? [] : [RollbackIssueData::blocking('version_not_restorable', (string) __('capell::message.version_not_restorable'), 'attributes')]),
+                    ...$restorable->notes,
+                    ...$limits,
+                    ...$this->validate($model, $targetState),
+                ],
+                targetState: $targetState,
+                isPartial: $restorable->isPartial,
+                mayBeOfStagedCopy: $restorable->mayBeOfStagedCopy,
+            );
+        });
     }
 
     /**
      * Apply a rollback. Re-validates first, then in a single transaction
      * restores owned relations and appends a rollback marker event.
+     *
+     * @param  bool  $acceptPartial  the person was shown that the version brings back only part of the record, or that
+     *                               it may be of a staged copy. Without that such a version is refused: it can hold
+     *                               words that nobody has reviewed.
      */
-    public function apply(Model&EventSourced $model, int $toVersion): RollbackPreviewData
+    public function apply(Model&EventSourced $model, int $toVersion, bool $acceptPartial = false): RollbackPreviewData
     {
-        $preview = $this->buildPreview($model, $toVersion);
+        $preview = PageReviewGuard::runInRecordContext($model, fn (): RollbackPreviewData => $this->restore($model, $toVersion, $acceptPartial));
 
-        if ($preview->isBlocked()) {
-            throw new RollbackBlocked($preview->blockingIssues());
-        }
-
-        $aggregateClass = $model->eventSourcedAggregate();
-        $uuid = $model->aggregateUuid();
-        $targetState = $preview->targetState;
-
-        if ($model instanceof Page && PageReviewGuard::restoreNeedsReview(auth()->user(), $model, $targetState)) {
-            throw new RollbackBlocked([
-                RollbackIssueData::blocking('needs_review', (string) __('capell::message.page_change_needs_review'), 'attributes'),
-            ]);
-        }
-
-        try {
-            DB::transaction(function () use ($model, $aggregateClass, $uuid, $toVersion, $targetState): void {
-                $model->eventSourcedSerializer()->restore($model, $targetState);
-
-                $aggregateClass::retrieve($uuid)
-                    ->recordRollback($toVersion, $targetState)
-                    ->persist();
-            });
-        } catch (PageUrlCollisionException $pageUrlCollisionException) {
-            throw new RollbackBlocked([
-                RollbackIssueData::blocking(
-                    code: 'page_url_conflict',
-                    message: sprintf("The URL '%s' is already in use by another page.", $pageUrlCollisionException->url),
-                    path: 'pageUrls.' . $pageUrlCollisionException->url,
-                ),
-            ]);
-        }
-
-        if ($model instanceof Page) {
+        // The restore ran with model events off, so what visitors were served is cleared here.
+        if ($model instanceof SchedulesPublication) {
+            event(new FrontendSurrogateKeysInvalidated($model->scheduledPublicationSurrogateKeys()));
+        } elseif ($model instanceof Page) {
             event(new FrontendSurrogateKeysInvalidated(['page-' . $model->getKey()]));
         }
 
@@ -110,8 +115,8 @@ final class RollbackService
     public function diffStates(array $currentState, array $targetState): array
     {
         return $this->differ->diff(
-            array_intersect_key($currentState, $targetState),
-            array_intersect_key($targetState, $currentState),
+            $this->withoutVisits(array_intersect_key($currentState, $targetState)),
+            $this->withoutVisits(array_intersect_key($targetState, $currentState)),
         );
     }
 
@@ -124,57 +129,49 @@ final class RollbackService
      */
     public function targetStateAt(string $uuid, int $toVersion): array
     {
-        $state = null;
-
-        // Walk the stored events at or before the target version, newest first,
-        // and stop at the first state-bearing one. Because every revision and
-        // rollback event carries full state, this resolves on the first row in
-        // the common case (toVersion is itself state-bearing) instead of
-        // deserialising the entire — possibly large — event stream.
-        /** @var class-string<EloquentStoredEvent> $storedEventModel */
-        $storedEventModel = config('event-sourcing.stored_event_model', EloquentStoredEvent::class);
-
-        foreach (
-            $storedEventModel::query()
-                ->where('aggregate_uuid', $uuid)
-                ->where('aggregate_version', '<=', $toVersion)
-                ->orderByDesc('aggregate_version')
-                ->cursor() as $record
-        ) {
-            $event = $this->eventFrom($record);
-
-            if ($event instanceof CarriesAggregateState) {
-                $state = $event->state();
-                break;
-            }
-        }
-
-        if ($state === null) {
-            throw new EventSourcingException(sprintf(
-                'No recorded state at or before version %d for aggregate %s.',
-                $toVersion,
-                $uuid,
-            ));
-        }
-
-        return $state;
+        return $this->recordedStateAt($uuid, $toVersion)['state'];
     }
 
     /**
      * What one version changed: its state compared with the state-bearing
-     * version before it. The first version compares with nothing, so all of
-     * its content is reported as added. Read-only.
+     * version before it. A page and its staged copies share one line of
+     * versions, so that is the one before it of the same copy, and the first
+     * of a staged copy compares with the page. The first version of a page
+     * compares with nothing, so all of its content is reported as added.
+     * Read-only.
      */
     public function compareWithPrevious(string $uuid, int $version): VersionComparisonData
     {
-        $state = $this->targetStateAt($uuid, $version);
-        [$previousVersion, $previousState] = $this->stateBefore($uuid, $version);
+        $recorded = $this->recordedStateAt($uuid, $version);
+        $previous = $this->recordedState($uuid, '<', $version, ofWorkspace: $recorded['workspaceId'] ?? 0)
+            ?? $this->recordedState($uuid, '<', $version, ofWorkspace: 0);
 
         return new VersionComparisonData(
             version: $version,
-            previousVersion: $previousVersion,
-            fields: $this->differ->diff($previousState, $state),
+            previousVersion: $previous['version'] ?? null,
+            fields: $this->differ->diff($this->withoutVisits($previous['state'] ?? []), $this->withoutVisits($recorded['state'])),
         );
+    }
+
+    /**
+     * Whether the last version of a record holds it as it is now. A page and its staged copies share one line of versions,
+     * so that is the last one of the page itself, or of this copy.
+     */
+    public function isRecorded(Model&EventSourced $model): bool
+    {
+        return PageReviewGuard::runInRecordContext($model, function () use ($model): bool {
+            $uuid = $model->aggregateUuid();
+            $last = $this->recordedState($uuid, '<=', $this->currentVersion($uuid), ofWorkspace: (int) ($model->getAttributes()['workspace_id'] ?? 0));
+
+            if ($last === null) {
+                return false;
+            }
+
+            $now = $model->eventSourcedSerializer()->capture($model);
+
+            // A section that was not kept when the version was recorded makes no difference while there is nothing in it.
+            return array_filter(array_diff_key($now, $last['state'])) === [] && $this->diffStates($now, $last['state']) === [];
+        });
     }
 
     public function currentVersion(string $uuid): int
@@ -189,10 +186,12 @@ final class RollbackService
      * admin uses this to decide whether restoring a given version moves content
      * backward (roll back) or forward (redo of undone content). Returns 0 when
      * the aggregate has no events yet.
+     *
+     * @param  ?int  $headVersion  the newest version of one record, where its staged copies have versions under the same uuid
      */
-    public function activeContentVersion(string $uuid): int
+    public function activeContentVersion(string $uuid, ?int $headVersion = null): int
     {
-        $headVersion = $this->currentVersion($uuid);
+        $headVersion ??= $this->currentVersion($uuid);
 
         if ($headVersion === 0) {
             return 0;
@@ -205,7 +204,7 @@ final class RollbackService
 
         $record = $storedEventModel::query()
             ->where('aggregate_uuid', $uuid)
-            ->orderByDesc('aggregate_version')
+            ->where('aggregate_version', $headVersion)
             ->first();
 
         if ($record === null) {
@@ -225,31 +224,129 @@ final class RollbackService
             : $headVersion;
     }
 
+    private function restore(Model&EventSourced $model, int $toVersion, bool $acceptPartial): RollbackPreviewData
+    {
+        $preview = $this->buildPreview($model, $toVersion);
+
+        if ($preview->isBlocked()) {
+            throw new RollbackBlocked($preview->blockingIssues());
+        }
+
+        if (($preview->isPartial || $preview->mayBeOfStagedCopy) && ! $acceptPartial) {
+            throw new RollbackBlocked([
+                RollbackIssueData::blocking('partial_version', (string) __('capell::message.partial_version'), 'attributes'),
+            ]);
+        }
+
+        if (PageReviewGuard::restoreNeedsReview(auth()->user(), $model, $preview->targetState)) {
+            throw new RollbackBlocked([
+                RollbackIssueData::blocking('needs_review', (string) __('capell::message.page_change_needs_review'), 'attributes'),
+            ]);
+        }
+
+        try {
+            DB::transaction(function () use ($model, $toVersion, $preview): void {
+                $serializer = $model->eventSourcedSerializer();
+                $versions = resolve(PageVersionContext::class);
+
+                // A restore loses nothing, and words can be there that no version has, such as those just staged in a copy.
+                if (! $this->isRecorded($model)) {
+                    $versions->recordingFor($model, static fn () => $model->eventSourcedAggregate()::retrieve($model->aggregateUuid())
+                        ->recordRevision($serializer->capture($model))
+                        ->persist());
+                }
+
+                $serializer->restore($model, $preview->targetState);
+
+                // The record as it is now: it may have kept words or addresses the version does not have.
+                $versions->recordingFor($model, static fn () => $model->eventSourcedAggregate()::retrieve($model->aggregateUuid())
+                    ->recordRollback($toVersion, $serializer->capture($model))
+                    ->persist());
+            });
+        } catch (PageUrlCollisionException $pageUrlCollisionException) {
+            throw new RollbackBlocked([
+                RollbackIssueData::blocking(
+                    code: 'page_url_conflict',
+                    message: sprintf("The URL '%s' is already in use by another page.", $pageUrlCollisionException->url),
+                    path: 'pageUrls.' . $pageUrlCollisionException->url,
+                ),
+            ]);
+        }
+
+        return $preview;
+    }
+
     /**
-     * The newest state-bearing event strictly before a version.
-     *
-     * @return array{0: int|null, 1: array<string, mixed>}
+     * @return array{version: int, state: array<string, mixed>, workspaceId: ?int, isRestorable: bool}
      */
-    private function stateBefore(string $uuid, int $version): array
+    private function recordedStateAt(string $uuid, int $version): array
+    {
+        return $this->recordedState($uuid, '<=', $version) ?? throw new EventSourcingException(sprintf(
+            'No recorded state at or before version %d for aggregate %s.',
+            $version,
+            $uuid,
+        ));
+    }
+
+    /**
+     * The newest state-bearing version before the given one, or at it, and the workspace it was recorded in: 0 for the
+     * page itself, null for one from before versions said so.
+     *
+     * Every revision and rollback event carries full state, so this resolves on the first row in the common case (the
+     * version is itself state-bearing) instead of deserialising the entire, possibly large, event stream. MySQL hands over
+     * every row of a query before the first can be read, so it asks for a few at a time.
+     *
+     * @param  '<'|'<='  $operator
+     * @param  ?int  $ofWorkspace  only versions of the copy in this workspace, or of the page itself with 0. One that does
+     *                             not say whose it is counts as the page's.
+     * @return array{version: int, state: array<string, mixed>, workspaceId: ?int, isRestorable: bool}|null
+     */
+    private function recordedState(string $uuid, string $operator, int $version, ?int $ofWorkspace = null): ?array
     {
         /** @var class-string<EloquentStoredEvent> $storedEventModel */
         $storedEventModel = config('event-sourcing.stored_event_model', EloquentStoredEvent::class);
+        $workspaceKey = 'meta_data->' . CapellAggregateRoot::META_WORKSPACE_ID;
 
         foreach (
             $storedEventModel::query()
                 ->where('aggregate_uuid', $uuid)
-                ->where('aggregate_version', '<', $version)
+                ->where('aggregate_version', $operator, $version)
+                ->when($ofWorkspace !== null, fn (Builder $query): Builder => $query->where(fn (Builder $of): Builder => $of
+                    ->where($workspaceKey, $ofWorkspace)
+                    ->when($ofWorkspace === 0, fn (Builder $page): Builder => $page->orWhereNull($workspaceKey))))
                 ->orderByDesc('aggregate_version')
-                ->cursor() as $record
+                ->lazy(5) as $record
         ) {
             $event = $this->eventFrom($record);
 
             if ($event instanceof CarriesAggregateState) {
-                return [(int) $record->getAttribute('aggregate_version'), $event->state()];
+                $workspaceId = $record->meta_data->get(CapellAggregateRoot::META_WORKSPACE_ID);
+
+                return [
+                    'version' => (int) $record->getAttribute('aggregate_version'),
+                    'state' => $event->state(),
+                    'workspaceId' => $workspaceId === null ? null : (int) $workspaceId,
+                    'isRestorable' => $record->meta_data->get(CapellAggregateRoot::META_IS_RESTORABLE) !== false,
+                ];
             }
         }
 
-        return [null, []];
+        return null;
+    }
+
+    /**
+     * Visits are counted on the addresses of a page. A restore leaves the counts alone, so a visit is no change to the page.
+     *
+     * @param  array<string, mixed>  $state
+     * @return array<string, mixed>
+     */
+    private function withoutVisits(array $state): array
+    {
+        if (is_array($state['pageUrls'] ?? null)) {
+            $state['pageUrls'] = array_map(static fn (array $url): array => Arr::except($url, ['hit_count', 'last_hit_at']), $state['pageUrls']);
+        }
+
+        return $state;
     }
 
     /**
@@ -258,6 +355,10 @@ final class RollbackService
      */
     private function validate(Model&EventSourced $model, array $targetState): array
     {
+        if ($this->isOutOfReach($model)) {
+            return [RollbackIssueData::blocking('copy_out_of_reach', (string) __('capell::message.copy_out_of_reach'), 'attributes')];
+        }
+
         $issues = [];
 
         foreach ($this->validatorRegistry->for($model) as $validator) {
@@ -267,6 +368,16 @@ final class RollbackService
         }
 
         return $issues;
+    }
+
+    /**
+     * Whether the record is a staged copy whose workspace could not be entered, because nobody is signed in or they may
+     * not use it. Its words and addresses cannot be found there, so a restore would add them a second time.
+     */
+    private function isOutOfReach(Model $model): bool
+    {
+        return PageReviewGuard::isStagedCopy($model)
+            && $model->newQueryWithoutScope(SoftDeletingScope::class)->whereKey($model->getKey())->doesntExist();
     }
 
     /**

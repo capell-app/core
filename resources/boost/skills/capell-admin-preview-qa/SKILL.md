@@ -9,9 +9,8 @@ Use this for the page edit screen's preview workflows. Keep the `capell` skill's
 
 ## How previews are built
 
-- The page edit header collects preview actions from every class implementing `Capell\Admin\Contracts\Extenders\PagePreviewActionExtender` and tagged with `PagePreviewActionExtender::TAG`. A package contributes an action without replacing core behaviour.
-- `Capell\Admin\Filament\Resources\Pages\Actions\PreviewDraftPageHeaderAction` (`previewDraftPage`) shows only for a pending page the editor may view. It opens a signed preview URL in a new tab, issued by `IssuePagePreviewTokenAction`.
-- When `capell-app/filament-peek` is installed, `PeekPagePreviewAction` (`peekPagePreview`) is the "Preview changes" action. On click it calls `CreatePagePreviewSnapshotAction` with the current Livewire form state, stores a snapshot in the cache, and dispatches `open-capell-page-preview-modal` with a temporary signed URL (route `capell-filament-peek.preview`).
+- The page editor takes preview actions from every class implementing `Capell\Admin\Contracts\Extenders\PagePreviewActionExtender` and tagged with `PagePreviewActionExtender::TAG`. It shows the first visible one as a badge with an eye beside the page's status, once something is typed and while the page is not live or has a draft waiting. Without such a package there is no badge.
+- When `capell-app/filament-peek` is installed, `PeekPagePreviewAction` (`peekPagePreview`) fills that badge. On click it calls `CreatePagePreviewSnapshotAction` with the current Livewire form state, stores a snapshot in the cache, and dispatches `open-capell-page-preview-modal` with a temporary signed URL (route `capell-filament-peek.preview`).
 - Layout Builder state that is not yet saved is carried by `StoreLayoutBuilderPreviewStateAction` and `LayoutBuilderPreviewStateData`, per user and page. Saving or resetting the layout must clear it.
 - Peek settings live in `config/capell-filament-peek.php` under `preview`: `cache_store`, `ttl_minutes` (default 15), `max_payload_kb` (default 512), `route_prefix`, `middleware` and `modal_device_presets`.
 

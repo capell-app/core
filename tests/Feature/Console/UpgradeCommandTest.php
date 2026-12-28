@@ -5,12 +5,19 @@ declare(strict_types=1);
 namespace Capell\Core\Tests\Feature\Console;
 
 use Capell\Core\Actions\Install\FindTableCollisionsAction;
+use Capell\Core\Actions\RuntimeRefresh\RestartQueueWorkersAction;
 use Capell\Core\Actions\Upgrade\ReadLatestInstalledVersionsAction;
+use Capell\Core\Actions\Upgrade\RecordUpgradeRunEventAction;
 use Capell\Core\Actions\Upgrade\ResolveAdminViewDirectoryAction;
 use Capell\Core\Actions\Upgrade\ResolveInstalledComposerVersionsAction;
+use Capell\Core\Actions\Upgrade\RunCapellUpgradeAction;
 use Capell\Core\Enums\ExtensionStatusEnum;
+use Capell\Core\Enums\Upgrade\UpgradeRunEventLevel;
+use Capell\Core\Enums\Upgrade\UpgradeRunStatus;
+use Capell\Core\Enums\Upgrade\UpgradeStage;
 use Capell\Core\Facades\CapellCore;
 use Capell\Core\Models\CapellExtension;
+use Capell\Core\Models\Page;
 use Capell\Core\Models\UpgradeLogEntry;
 use Capell\Core\Models\UpgradeRun;
 use Capell\Core\Models\UpgradeRunEvent;
@@ -21,12 +28,15 @@ use Capell\Core\Tests\Feature\Console\Fixtures\ReportOnlyMutatingStep;
 use Capell\Core\Tests\Support\HostMigrationIsolation;
 use Composer\InstalledVersions;
 use Illuminate\Console\Command;
+use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Schema;
+use Mockery;
+use RuntimeException;
 
 beforeEach(function (): void {
     $this->beforeApplicationDestroyed(HostMigrationIsolation::setUp(app()));
@@ -60,6 +70,42 @@ it('rebuilds the package cache after optimize:clear so the runtime role manifest
     artisanCommand('capell:upgrade', ['--force' => true])->assertSuccessful();
 
     expect($calls)->toBe(['optimize:clear', 'capell:package-cache']);
+});
+
+it('restarts queue workers before anything changes and again when the upgrade ends', function (): void {
+    Cache::forget('illuminate:queue:restart');
+    $signalDuringUpgrade = null;
+    config(['capell.install.skip_optimize_clear' => false]);
+    Artisan::command('optimize:clear', function () use (&$signalDuringUpgrade): int {
+        $signalDuringUpgrade = Cache::get('illuminate:queue:restart');
+        // Clearing the caches takes the signal away, which is one reason to send it again.
+        Cache::forget('illuminate:queue:restart');
+
+        return Command::SUCCESS;
+    })->describe('stub');
+
+    artisanCommand('capell:upgrade', ['--force' => true])->assertSuccessful();
+
+    expect($signalDuringUpgrade)->toBeInt()
+        ->and(Cache::get('illuminate:queue:restart'))->toBeInt();
+});
+
+it('finishes the upgrade when the restart signal cannot be written', function (): void {
+    $cache = Mockery::mock(Repository::class);
+    $cache->shouldReceive('forever')->twice()->andThrow(new RuntimeException('The cache cannot be written.'));
+    app()->instance(RestartQueueWorkersAction::class, new RestartQueueWorkersAction($cache));
+
+    artisanCommand('capell:upgrade', ['--force' => true, '--no-clear-cache' => true])
+        ->expectsOutputToContain('could not be told to restart')
+        ->assertSuccessful();
+});
+
+it('leaves queue workers alone in a dry run', function (): void {
+    Cache::forget('illuminate:queue:restart');
+
+    artisanCommand('capell:upgrade', ['--dry-run' => true])->assertSuccessful();
+
+    expect(Cache::get('illuminate:queue:restart'))->toBeNull();
 });
 
 it('skips optimize:clear when the harness opts out through configuration', function (): void {
@@ -355,6 +401,163 @@ it('skips an installed package that has no manifest and still reports one it can
     'broken manifest' => ['{', 1],
 ]);
 
+it('passes a strict dry run on a site that was never upgraded', function (): void {
+    ResolveInstalledComposerVersionsAction::mock()->shouldReceive('handle')->andReturn(['capell-app/core' => '1.2.0', 'capell-app/admin' => '1.2.0']);
+    UpgradeLogEntry::query()->delete();
+
+    artisanCommand('capell:upgrade', ['--dry-run' => true, '--strict' => true])
+        ->expectsOutputToContain('No version is recorded yet.')
+        ->doesntExpectOutputToContain('no ledger entry')
+        ->assertSuccessful();
+});
+
+it('still passes a strict dry run on a new site once the nightly activity count has run', function (): void {
+    ResolveInstalledComposerVersionsAction::mock()->shouldReceive('handle')->andReturn(['capell-app/core' => '1.2.0']);
+    UpgradeLogEntry::query()->delete();
+
+    artisanCommand('capell:activity:rollup')->assertSuccessful()->run();
+    expect(UpgradeLogEntry::query()->pluck('type')->all())->toBe(['maintenance']);
+
+    artisanCommand('capell:upgrade', ['--dry-run' => true, '--strict' => true])
+        ->expectsOutputToContain('No version is recorded yet.')
+        ->assertSuccessful();
+});
+
+it('notes a package added since the last upgrade, and fails a strict dry run on a package that is gone or older', function (): void {
+    ResolveInstalledComposerVersionsAction::mock()->shouldReceive('handle')->andReturn(['capell-app/core' => '1.2.0', 'capell-app/blog' => '1.2.0']);
+    UpgradeLogEntry::query()->delete();
+    $record = static fn (string $package, string $version): UpgradeLogEntry => UpgradeLogEntry::query()->create([
+        'type' => 'version_snapshot', 'key' => $package, 'package' => $package,
+        'status' => 'recorded', 'ran_at' => now()->subDay(), 'meta' => ['to_version' => $version],
+    ]);
+    $record('capell-app/core', '1.2.0');
+    UpgradeRun::query()->create(['status' => UpgradeRunStatus::Succeeded, 'dry_run' => false, 'started_at' => now()->subDay(), 'finished_at' => now()->subDay()]);
+
+    artisanCommand('capell:upgrade', ['--dry-run' => true, '--strict' => true])
+        ->expectsOutputToContain('capell-app/blog => 1.2.0 — added since the last upgrade. The next one records its version.')
+        ->doesntExpectOutputToContain('no ledger entry')
+        ->assertSuccessful();
+
+    $gone = $record('capell-app/gone', '1.2.0');
+
+    artisanCommand('capell:upgrade', ['--dry-run' => true, '--strict' => true])
+        ->expectsOutputToContain('capell-app/gone — ledger package is absent from Composer.')
+        ->assertFailed();
+
+    $gone->delete();
+    $record('capell-app/core', '1.3.0');
+
+    artisanCommand('capell:upgrade', ['--dry-run' => true, '--strict' => true])
+        ->expectsOutputToContain('capell-app/core => 1.2.0 — downgrade from 1.3.0.')
+        ->assertFailed();
+});
+
+it('fails a strict dry run when the last full upgrade stopped, whatever partial runs came after it', function (): void {
+    ResolveInstalledComposerVersionsAction::mock()->shouldReceive('handle')->andReturn(['capell-app/core' => '1.2.0', 'capell-app/blog' => '1.2.0']);
+    UpgradeLogEntry::query()->delete();
+    UpgradeLogEntry::query()->create([
+        'type' => 'version_snapshot', 'key' => 'capell-app/core', 'package' => 'capell-app/core',
+        'status' => 'recorded', 'ran_at' => now()->subDays(2), 'meta' => ['to_version' => '1.2.0'],
+    ]);
+    $run = static fn (UpgradeRunStatus $status, bool $onlyMigrations): UpgradeRun => UpgradeRun::query()->create([
+        'status' => $status, 'dry_run' => false, 'options' => ['only_migrations' => $onlyMigrations],
+        'started_at' => now()->subHour(), 'finished_at' => now()->subHour(),
+    ]);
+    $run(UpgradeRunStatus::Failed, false);
+    $run(UpgradeRunStatus::Succeeded, true);
+
+    artisanCommand('capell:upgrade', ['--dry-run' => true, '--strict' => true])
+        ->expectsOutputToContain('No full upgrade has finished with these packages')
+        ->expectsOutputToContain('capell-app/blog => 1.2.0 — Composer package has no ledger entry.')
+        ->assertFailed();
+
+    $run(UpgradeRunStatus::Succeeded, false);
+
+    artisanCommand('capell:upgrade', ['--dry-run' => true, '--strict' => true])
+        ->expectsOutputToContain('capell-app/blog => 1.2.0 — added since the last upgrade.')
+        ->assertSuccessful();
+});
+
+it('fails a strict dry run when the last full upgrade had its steps declined, or the newest run of any kind stopped', function (): void {
+    ResolveInstalledComposerVersionsAction::mock()->shouldReceive('handle')->andReturn(['capell-app/core' => '1.2.0', 'capell-app/blog' => '1.2.0']);
+    UpgradeLogEntry::query()->delete();
+    UpgradeLogEntry::query()->create([
+        'type' => 'version_snapshot', 'key' => 'capell-app/core', 'package' => 'capell-app/core',
+        'status' => 'recorded', 'ran_at' => now()->subDays(2), 'meta' => ['to_version' => '1.2.0'],
+    ]);
+    $run = static fn (UpgradeRunStatus $status, bool $onlyMigrations): UpgradeRun => UpgradeRun::query()->create([
+        'status' => $status, 'dry_run' => false, 'options' => ['only_migrations' => $onlyMigrations],
+        'started_at' => now()->subHour(), 'finished_at' => now()->subHour(),
+    ]);
+
+    // A full run whose steps were declined ends well and records no version.
+    RecordUpgradeRunEventAction::run(
+        run: $run(UpgradeRunStatus::Succeeded, false),
+        level: UpgradeRunEventLevel::Info,
+        message: RunCapellUpgradeAction::VERSION_LEDGER_SKIPPED,
+        stage: UpgradeStage::VersionLedger,
+    );
+
+    artisanCommand('capell:upgrade', ['--dry-run' => true, '--strict' => true])
+        ->expectsOutputToContain('No full upgrade has finished with these packages')
+        ->doesntExpectOutputToContain('added since the last upgrade')
+        ->assertFailed();
+
+    $run(UpgradeRunStatus::Succeeded, false);
+
+    artisanCommand('capell:upgrade', ['--dry-run' => true, '--strict' => true])
+        ->expectsOutputToContain('capell-app/blog => 1.2.0 — added since the last upgrade.')
+        ->assertSuccessful();
+
+    // Migrations that stopped half way are a stopped upgrade, though the run was of the migrations only.
+    $run(UpgradeRunStatus::Failed, true);
+
+    artisanCommand('capell:upgrade', ['--dry-run' => true, '--strict' => true])
+        ->expectsOutputToContain('No full upgrade has finished with these packages')
+        ->assertFailed();
+
+    // Run again and ended well: the full upgrade before it decides once more.
+    $run(UpgradeRunStatus::Succeeded, true);
+
+    artisanCommand('capell:upgrade', ['--dry-run' => true, '--strict' => true])
+        ->expectsOutputToContain('capell-app/blog => 1.2.0 — added since the last upgrade.')
+        ->assertSuccessful();
+});
+
+it('fails a strict dry run when an upgrade started on the site and recorded no version', function (string $leftBehind): void {
+    ResolveInstalledComposerVersionsAction::mock()->shouldReceive('handle')->andReturn(['capell-app/core' => '1.2.0', 'capell-app/admin' => '1.2.0']);
+    UpgradeLogEntry::query()->delete();
+
+    if ($leftBehind === 'step') {
+        UpgradeLogEntry::query()->create([
+            'type' => 'step', 'key' => 'tests.step-that-failed', 'package' => 'capell-app/core',
+            'status' => 'failed', 'ran_at' => now()->subHour(), 'meta' => ['output' => 'Stopped part-way.'],
+        ]);
+    } else {
+        UpgradeRun::query()->create(['status' => UpgradeRunStatus::Failed, 'dry_run' => false, 'started_at' => now()->subHour(), 'finished_at' => now()->subHour()]);
+    }
+
+    artisanCommand('capell:upgrade', ['--dry-run' => true, '--strict' => true])
+        ->expectsOutputToContain('capell-app/core => 1.2.0 — Composer package has no ledger entry.')
+        ->doesntExpectOutputToContain('No version is recorded yet.')
+        ->assertFailed();
+})->with([
+    'a step that failed' => ['step'],
+    'a run that stopped before it recorded versions' => ['run'],
+]);
+
+it('still passes a strict dry run on a new site after a preview or an upgrade that never started', function (): void {
+    ResolveInstalledComposerVersionsAction::mock()->shouldReceive('handle')->andReturn(['capell-app/core' => '1.2.0']);
+    UpgradeLogEntry::query()->delete();
+    UpgradeRun::query()->create(['status' => UpgradeRunStatus::Succeeded, 'dry_run' => true, 'started_at' => now()->subHour(), 'finished_at' => now()->subHour()]);
+    UpgradeRun::query()->create(['status' => UpgradeRunStatus::ManualRequired, 'dry_run' => false, 'finished_at' => now()->subHour()]);
+    UpgradeRun::query()->create(['status' => UpgradeRunStatus::Queued, 'dry_run' => false, 'queued_at' => now()->subHour()]);
+
+    artisanCommand('capell:upgrade', ['--dry-run' => true, '--strict' => true])
+        ->expectsOutputToContain('No version is recorded yet.')
+        ->assertSuccessful();
+});
+
 it('reports unknown version compatibility when the upgrade ledger is unavailable', function (): void {
     Schema::dropIfExists('capell_upgrade_log');
 
@@ -376,8 +579,14 @@ it('does not record versions when interactive upgrade steps are declined', funct
         ->expectsConfirmation('Run the above upgrade steps?', 'no')
         ->assertSuccessful();
 
+    // The version audit knows a run that recorded nothing by this stored event.
+    $skipped = UpgradeRunEvent::query()
+        ->where('stage', UpgradeStage::VersionLedger->value)
+        ->where('message', RunCapellUpgradeAction::VERSION_LEDGER_SKIPPED);
+
     expect(CmdTrackedStep::$runs)->toBe(0)
-        ->and(UpgradeLogEntry::query()->versionSnapshots()->count())->toBe(0);
+        ->and(UpgradeLogEntry::query()->versionSnapshots()->count())->toBe(0)
+        ->and($skipped->exists())->toBeTrue();
 });
 
 it('aborts when another upgrade holds the lock', function (): void {
@@ -412,6 +621,14 @@ it('re-runs an already applied step with --force-step', function (): void {
 
     expect(CmdTrackedStep::$runs)->toBe(2)
         ->and(UpgradeLogEntry::query()->steps()->where('key', 'core.cmd-tracked')->where('status', 'success')->count())->toBe(2);
+});
+
+it('shows what a step has to say, also when only the steps are run', function (): void {
+    Page::factory()->count(2)->create();
+    DB::table('pages')->update(['_lft' => 1, '_rgt' => 2]);
+
+    expect(Artisan::call('capell:upgrade', ['--only-steps' => true, '--force' => true, '--no-clear-cache' => true]))->toBe(Command::SUCCESS)
+        ->and(Artisan::output())->toContain('The page tree is right again');
 });
 
 it('fails when a forced step id is unknown', function (): void {

@@ -11,7 +11,7 @@ return [
         'adopt_unknown' => 'No Capell migration creates a table named :table.',
         'adopt_missing' => 'The table :table does not exist, so there is nothing to adopt.',
         'adopt_recorded' => 'The creating migration :migration is already recorded; nothing to do.',
-        'adopt_mismatch' => 'The table :table does not match the table that migration :migration creates, so it is not adopted. Use the prefix or alias route instead.',
+        'adopt_mismatch' => 'The table :table does not match the table that migration :migration creates, so it is not adopted. If the table belongs to another application, set a table prefix or alias in the capell.database configuration. If it is left over from an earlier Capell upgrade or restore, put the database backup back into an empty database and run the upgrade again.',
         'adopt_confirm' => 'The table :table matches migration :migration. Run again with --confirm to record that migration.',
         'adopt_done' => 'Recorded migration :migration for :table.',
         'invalid_prefix' => 'A table prefix may only contain letters, numbers and underscores, and must not start with a number.',
@@ -43,13 +43,18 @@ return [
         'starter_users_refused' => '{1} Skipped :count starter account: an embedded install never adds accounts to the host application.|[2,*] Skipped :count starter accounts: an embedded install never adds accounts to the host application.',
         'intro' => 'Installing Capell into the :panel panel (:path).',
         'complete' => 'Capell is installed into the :panel panel. Sign in as :email to open it.',
+        'accounts_open' => 'If your panel has a Users or Roles screen of its own, add a policy for its model first: without one, Filament opens the screen to everybody who may enter the panel.',
+        'accounts_closed' => 'If your panel has a Users or Roles screen of its own, Capell keeps it closed to everybody but its Administrators until you add a policy for its model or set CAPELL_REFUSE_ACCOUNTS_WITHOUT_POLICY=false in the environment.',
+        'theme_sources' => "Add these lines to your panel's theme CSS file, then run npm run build. Without them Capell's screens open without their styles. No theme yet? Run php artisan make:filament-theme first.",
         'plan' => [
             'title' => 'Capell install plan for the :panel panel',
             'files' => 'Files changed',
             'provider' => ':path: adds ->plugin(CapellAdminPlugin::make()->embedded()) and its use line',
             'env' => '.env: sets CAPELL_PANEL_MODE=embedded',
+            'accounts_env' => '.env: sets CAPELL_REFUSE_ACCOUNTS_WITHOUT_POLICY=false, so your own rules alone decide who manages people and roles',
             'migrations' => 'database/migrations and database/settings: Capell migrations are published (the Spatie permission migration is not)',
             'storage_link' => 'public/storage: linked with storage:link when the link is missing',
+            'frontend_files' => "public/vendor/capell-frontend and public/capell-logo.svg: Capell's own built files for public pages",
             'tables_created' => 'Capell tables created',
             'host_tables' => 'Host tables changed (existing rows keep their values)',
             'users' => 'users: adds nullable or defaulted columns bio, dismissed_hints, admin_workspace_preferences, preferred_admin_language_id (no foreign key), first_signed_in_at, must_change_password, last_signed_in_at and show_developer_tools',
@@ -73,6 +78,12 @@ return [
         'assets' => 'Package setup is complete. Retry only frontend preparation and assets: :command. This does not repeat demo content setup.',
         'inspect' => 'Review the remaining work with :command. Resolve the failed step before rerunning installation; do not repeat --force or demo setup on a partial installation.',
         'build_failed' => 'Frontend dependency installation or build failed.',
+    ],
+    'finished_styles' => [
+        'used' => ":manager is not installed, so this site uses the finished styles that come with Capell. To change a theme's own styles or scripts, install Node.js and run php artisan capell:frontend-after-install --apply.",
+        'not_used' => ':manager is not installed and this site builds its own styles, so nothing was replaced. Run the build where Node.js is installed.',
+        'needs_build' => ':manager is not installed, and an extension brings files that need a build: :files. Install Node.js, or remove the extension.',
+        'ready' => 'Styles and scripts are ready.',
     ],
     'simple' => [
         'app_url_manual' => 'Set APP_URL=:url in your environment: this application has no .env file to update.',
@@ -147,8 +158,6 @@ return [
         'check_composer' => 'Keep selected and check Composer download access',
     ],
     'site' => [
-        'name_label' => 'What is the site called?',
-        'name_hint' => 'Shown in the admin and used as the site title. You can change it later.',
         'name_required' => 'Enter a name for the site.',
         'name_too_long' => 'Use :max characters or fewer for the site name.',
         'url_label' => "What is the site's address?",
@@ -158,6 +167,8 @@ return [
     'skipped' => [
         'not_in_public_channel' => ':package was not installed: it is not on the public package channel yet. Everything else is installing. Once released, add it with php artisan capell:extension-install :package.',
         'may_need_licence' => ':package was not installed: it may need a licence this install cannot check. Everything else is installing. Confirm your licence, then add it with php artisan capell:extension-install :package.',
+        'cannot_be_downloaded' => ':package was not installed: it cannot be downloaded at the moment. Everything else is installing. Try again later with php artisan capell:extension-install :package.',
+        'licence_not_stated' => ':package was not installed: the catalogue did not say whether it is free. Everything else is installing. To add it, run php artisan capell:extension-install :package.',
     ],
     'preset' => [
         'unknown' => 'Unknown install preset ":preset".',
@@ -176,7 +187,6 @@ return [
     ],
     'suites' => [
         'goal_label' => 'What are you building?',
-        'goal_hint_compact' => 'Pick the closest match. Nothing installs until you confirm. To choose individual extensions, rerun with --packages.',
         'goal_hint' => 'Pick the closest match. You can adjust your choices next; nothing installs until you confirm.',
         'custom_option' => "I'll choose my own packages",
         'recommended_label' => 'Recommended for :suite',
@@ -237,7 +247,7 @@ return [
         'homepage_kept' => 'Keep your own home page: routes/web.php has a route for / and it is not changed',
         'homepage_welcome' => "Replace Laravel's welcome page: its route in routes/web.php is removed and Capell serves the home page",
         'package_cache' => 'Refresh package discovery cache',
-        'build_assets' => 'Install frontend dependencies and build assets',
+        'build_assets' => 'Build the styles and scripts, or use the finished ones when Node.js is not installed',
         'sitemap' => 'Generate sitemap',
         'tooling_selected' => 'Ensure Laravel Boost and Capell Agent Bridge are installed',
         'database_fresh' => 'DELETE ALL TABLES AND DATA, then reinstall',
@@ -293,6 +303,7 @@ return [
             'first_page' => [
                 'editable' => 'Published, and you can edit it in Admin',
                 'present_unverified' => 'Published. Admin will offer its edit link from the next request',
+                'not_served' => 'Ready to edit in Admin. Visitors do not see it yet',
                 'present_unverified_no_admin' => 'Published. No Admin panel is installed to edit it',
                 'draft' => 'Created but not published yet',
                 'missing' => 'Not created yet',
@@ -330,6 +341,10 @@ return [
             'first_page_editable' => [
                 'label' => 'Your site',
                 'detail' => 'Your homepage is published at :url. Edit it under Admin → Pages.',
+            ],
+            'first_page_embedded' => [
+                'label' => 'Your site',
+                'detail' => 'Capell made a home page, which you can edit under Pages. Visitors do not see it yet: your application keeps its own home page, and public Capell pages need the Frontend package. See “Show pages to visitors” in docs/admin/embedded-panel.md.',
             ],
             'first_page_unverified' => [
                 'label' => 'Your site',

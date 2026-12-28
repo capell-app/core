@@ -19,7 +19,22 @@ Home
 └── Contact
 ```
 
-Every page can have a parent, and every parent can have any number of children. The hierarchy is stored using a nested set model, which makes querying subtrees (e.g. "all descendants of Services") efficient.
+Every page can have a parent, and every parent can have any number of children. Each page stores its parent, and that is what decides where it belongs. Capell also numbers the pages in a nested set, which keeps lists in order. If the two ever disagree, the parent is right: deleting, restoring, moving and changing addresses follow the parents, and never reach a page of another site.
+
+### When several people change pages at once
+
+Creating, moving, deleting and restoring a page take turns, so two pages never get the same place. The wait is normally a fraction of a second. If another change takes more than ten seconds, the page is not saved, the form keeps what was typed, and a message asks the person to try again. Saving a page without moving it waits for nobody.
+
+### Checking and repairing the page tree
+
+Before changes took turns, pages created at the same moment could end up in the wrong place. **Site health** and `php artisan capell:doctor` say when that has happened. This puts them right:
+
+```bash
+php artisan capell:repair-page-tree --check
+php artisan capell:repair-page-tree
+```
+
+The first command only reports. The second works out every place again from the parents, keeps pages with the same parent in the order they are in, and changes no address, status or date. A page whose parent is missing or on another site goes to the top level, and the command lists it so that you can choose a parent.
 
 [![Pages list showing the hierarchy backed by Core page records](images/screenshots/core-page-structure.png)](images/screenshots/core-page-structure.png)
 
@@ -79,15 +94,15 @@ Every page exists in one of two states:
 - **Draft** — visible only in the admin preview; not served on the frontend; not included in the static HTML cache or sitemaps.
 - **Published** — live on the frontend, included in the cache and sitemaps.
 
-Changes to a published page create a new draft version. Publishing the draft updates the live version and triggers a cache purge for that page.
+**Save** on a published page puts the changes live at once and purges the cache for that page. **Save as draft**, behind the arrow, keeps them in the page's one draft, which everybody who may edit the page shares. Visitors see the draft once somebody publishes it.
 
 ### Scheduled publishing
 
-Set **Visible from** to a future date and time to schedule a page. Capell makes the page visible when that time arrives. Leave **Visible from** empty and use **Publish** to publish immediately.
+Choose **Schedule** behind the arrow, and set **Goes live on** and, if you want, **Comes down on**. The times are in the site's time zone. The page then says when it goes live, with **Change** and **Cancel**. On a live page this schedules the draft. Laravel's scheduler has to run for that.
 
 ### Putting a page back on the site
 
-A page that was unpublished, or whose end date has passed, says "Not on your site" in the Publish panel. **Publish** asks for the same confirmation as a draft, clears the end date and puts the page back. **Save version** keeps your changes and leaves the page off the site.
+A page that was unpublished, or whose end date has passed, says "Not live" beside its name. **Publish** clears the end date and puts the page back. **Save draft** keeps your changes and leaves the page off the site.
 
 ### Draft previews
 

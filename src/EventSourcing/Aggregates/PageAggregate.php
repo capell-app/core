@@ -15,6 +15,8 @@ use Capell\Core\EventSourcing\Events\PageRolledBack;
 use Capell\Core\EventSourcing\Events\PageSubmittedForReview;
 use Capell\Core\EventSourcing\Events\PageUnpublished;
 use Carbon\CarbonImmutable;
+use Override;
+use Spatie\EventSourcing\StoredEvents\ShouldBeStored;
 
 /**
  * The first adopter of the event-sourcing foundation: a composite aggregate
@@ -58,7 +60,7 @@ final class PageAggregate extends CapellAggregateRoot
     {
         $this->guard(
             $this->currentStatus()->canTransitionTo(PageWorkflowStatus::InReview),
-            'A page can only be submitted for review from draft or changes-requested.',
+            'A page that is in review, scheduled, live or archived cannot be submitted for review.',
         );
 
         return $this->recordWorkflow(new PageSubmittedForReview);
@@ -137,6 +139,13 @@ final class PageAggregate extends CapellAggregateRoot
         );
 
         return $this->recordWorkflow(new PageArchived);
+    }
+
+    /** @return list<class-string<ShouldBeStored>> */
+    #[Override]
+    protected function versionEvents(): array
+    {
+        return [PageRevisionRecorded::class, PageRolledBack::class];
     }
 
     protected function applySubmittedForReview(PageSubmittedForReview $event): void

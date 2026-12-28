@@ -19,9 +19,9 @@ use Capell\Core\Models\PageUrl;
 use Capell\Core\Models\Site;
 use Capell\Core\Support\Slug\SlugGenerator;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Str;
 
 class PageCreator implements PageCreatable
 {
@@ -107,12 +107,12 @@ class PageCreator implements PageCreatable
                 $page->translations()->firstOrCreate([
                     'language_id' => $language->id,
                 ], [
-                    'title' => __('capell::generic.page_not_found'),
-                    'content' => __('capell::generic.page_not_found_content'),
+                    'title' => __('capell::generic.page_not_found', [], $this->localeOf($language)),
+                    'content' => __('capell::generic.page_not_found_content', [], $this->localeOf($language)),
                     'meta' => [
                         'slug' => 'not-found',
-                        'description' => __('capell::generic.page_not_found_meta_description', [], $language->code),
-                        'error_status_copy' => $this->errorStatusCopyDefaults(),
+                        'description' => __('capell::generic.page_not_found_meta_description', [], $this->localeOf($language)),
+                        'error_status_copy' => $this->errorStatusCopyDefaults($this->localeOf($language)),
                     ],
                 ]);
             });
@@ -170,11 +170,11 @@ class PageCreator implements PageCreatable
                 $page->translations()->firstOrCreate([
                     'language_id' => $language->id,
                 ], [
-                    'title' => __('capell::generic.maintenance'),
-                    'content' => '<p>We are making a few updates. Please check back soon.</p>',
+                    'title' => __('capell::generic.maintenance', [], $this->localeOf($language)),
+                    'content' => __('capell::generic.maintenance_content', [], $this->localeOf($language)),
                     'meta' => [
                         'slug' => 'maintenance',
-                        'description' => __('capell::generic.maintenance_meta_description', [], $language->code),
+                        'description' => __('capell::generic.maintenance_meta_description', [], $this->localeOf($language)),
                     ],
                 ]);
             });
@@ -190,37 +190,30 @@ class PageCreator implements PageCreatable
      */
     public function createHomePage(Site $site, Collection $languages): Page
     {
-        $layout = $this->getLayout(LayoutEnum::Home);
-        $type = $this->getPageType(PageTypeEnum::Home);
-
-        $defaults = [
-            'layout_id' => $layout->id,
-            'site_id' => $site->id,
-            'blueprint_id' => $type->id,
-            'name' => __('capell::generic.home'),
-            'order' => 1,
-        ];
-
-        return DB::transaction(function () use ($defaults, $languages, $layout, $site, $type): Page {
-            $page = $this->existingRootPage($site, $languages);
+        return DB::transaction(function () use ($languages, $site): Page {
+            $page = $this->existingHomePage($site);
 
             if ($page instanceof Page) {
-                $page->forceFill($defaults)->save();
+                $languages = $this->languagesWithoutHome($page, $site, $languages);
             } else {
+                $defaults = [
+                    'layout_id' => $this->getLayout(LayoutEnum::Home)->id,
+                    'site_id' => $site->id,
+                    'blueprint_id' => $this->getPageType(PageTypeEnum::Home)->id,
+                    'name' => __('capell::generic.home'),
+                    'order' => 1,
+                ];
+
                 $page = CapellCore::createOrUpdateModel(
                     $this->pageModel,
-                    [
-                        'layout_id' => $layout->id,
-                        'site_id' => $site->id,
-                        'blueprint_id' => $type->id,
-                    ],
+                    Arr::only($defaults, ['layout_id', 'site_id', 'blueprint_id']),
                     fn (array $data): array => CapellCore::mergeModelInterceptorData($defaults, $data),
                     PageInterceptorInterface::class,
                 );
             }
 
             $languages->each(function (Language $language) use ($page, $site): void {
-                $title = ctype_digit($site->name[0]) ? $site->name : Str::title($site->name);
+                $title = $site->name;
 
                 $page->translations()->firstOrCreate([
                     'language_id' => $language->id,
@@ -229,8 +222,8 @@ class PageCreator implements PageCreatable
                     'content' => sprintf('<p>Welcome to %s</p>', $title),
                     'meta' => [
                         'slug' => '/',
-                        'description' => __('capell::generic.home_meta_description', ['site' => $title], $language->code),
-                        'label' => __('capell::generic.home'),
+                        'description' => __('capell::generic.home_meta_description', ['site' => $title], $this->localeOf($language)),
+                        'label' => __('capell::generic.home', [], $this->localeOf($language)),
                         'title' => ':site',
                         'hero' => sprintf('<p>Welcome to %s</p>', $title),
                     ],
@@ -278,11 +271,11 @@ class PageCreator implements PageCreatable
                 $page->translations()->firstOrCreate([
                     'language_id' => $language->id,
                 ], [
-                    'title' => __('capell::generic.welcome'),
-                    'content' => __('capell::generic.welcome_content'),
+                    'title' => __('capell::generic.welcome', [], $this->localeOf($language)),
+                    'content' => __('capell::generic.welcome_content', [], $this->localeOf($language)),
                     'meta' => [
                         'slug' => 'welcome',
-                        'description' => __('capell::generic.welcome_meta_description', [], $language->code),
+                        'description' => __('capell::generic.welcome_meta_description', [], $this->localeOf($language)),
                     ],
                 ]);
             });
@@ -399,6 +392,12 @@ class PageCreator implements PageCreatable
         return $this->typeCreator->createPageType($key);
     }
 
+    /** A visitor reads these words, so they are in the language of the page and not in that of whoever creates it. */
+    private function localeOf(Language $language): string
+    {
+        return filled($language->locale) ? $language->locale : (string) $language->code;
+    }
+
     /**
      * Per-status headline + description defaults keyed by HTTP status.
      *
@@ -407,14 +406,14 @@ class PageCreator implements PageCreatable
      *
      * @return array<int, array{headline: string, description: string}>
      */
-    private function errorStatusCopyDefaults(): array
+    private function errorStatusCopyDefaults(string $locale): array
     {
         $copy = [];
 
         foreach (self::ERROR_PAGE_STATUSES as $status) {
             $copy[$status] = [
-                'headline' => (string) __(sprintf('capell::generic.error_%s_headline', $status)),
-                'description' => (string) __(sprintf('capell::generic.error_%s_description', $status)),
+                'headline' => (string) __(sprintf('capell::generic.error_%s_headline', $status), [], $locale),
+                'description' => (string) __(sprintf('capell::generic.error_%s_description', $status), [], $locale),
             ];
         }
 
@@ -429,31 +428,44 @@ class PageCreator implements PageCreatable
         return $this->typeModel::query();
     }
 
-    /**
-     * @param  Collection<int, Language>  $languages
-     */
-    private function existingRootPage(Site $site, Collection $languages): ?Page
+    /** The page at the site's root address is its home page, whatever layout, type and name it was given since. */
+    private function existingHomePage(Site $site): ?Page
     {
-        $languageIds = $languages
-            ->map(fn (Language $language): int => (int) $language->getKey())
-            ->filter()
-            ->values()
-            ->all();
+        $pageIds = $this->rootAddresses($site)
+            ->where('pageable_type', (new Page)->getMorphClass())
+            ->orderByDesc('status')
+            ->orderBy('id')
+            ->pluck('pageable_id');
 
-        if ($languageIds === []) {
-            return null;
+        foreach ($pageIds as $pageId) {
+            $page = $this->pageModel::query()->whereKey($pageId)->first();
+
+            if ($page instanceof Page) {
+                return $page;
+            }
         }
 
-        $pageUrl = PageUrl::query()
-            ->where('site_id', $site->getKey())
-            ->whereIn('language_id', $languageIds)
-            ->where('url', '/')
-            ->where('pageable_type', (new Page)->getMorphClass())
-            ->with('pageable')
-            ->first();
+        return $this->pageModel::query()->where('site_id', $site->getKey())->homePage()->orderBy('id')->first();
+    }
 
-        $page = $pageUrl?->pageable;
+    /**
+     * The languages the home page is still to be written in: neither this page nor another one at the root has them.
+     *
+     * @param  Collection<int, Language>  $languages
+     * @return Collection<int, Language>
+     */
+    private function languagesWithoutHome(Page $page, Site $site, Collection $languages): Collection
+    {
+        $taken = $page->translations()->pluck('language_id')
+            ->merge($this->rootAddresses($site)->pluck('language_id'))
+            ->all();
 
-        return $page instanceof Page ? $page : null;
+        return $languages->reject(fn (Language $language): bool => in_array($language->getKey(), $taken, true));
+    }
+
+    /** @return Builder<PageUrl> */
+    private function rootAddresses(Site $site): Builder
+    {
+        return PageUrl::query()->where('site_id', $site->getKey())->where('url', '/');
     }
 }

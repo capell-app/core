@@ -4,8 +4,6 @@ declare(strict_types=1);
 
 namespace Capell\Core\Support\EditorScratchDrafts;
 
-use Capell\Core\Models\EditorScratchDraft;
-use Carbon\CarbonImmutable;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Contracts\Filesystem\Filesystem;
 use Illuminate\Http\UploadedFile;
@@ -19,10 +17,9 @@ use Illuminate\Support\Facades\Storage;
  */
 final class EditorDraftImages
 {
-    public const string DIRECTORY = 'editor-draft-images';
+    use PrunesUnusedDraftFiles;
 
-    /** A copy this new may belong to a draft that is about to be stored. */
-    private const int MINIMUM_AGE_MINUTES = 60 * 24;
+    public const string DIRECTORY = 'editor-draft-images';
 
     public function store(UploadedFile $image, Authenticatable $user): ?string
     {
@@ -54,6 +51,13 @@ final class EditorDraftImages
             && $this->disk()->exists($path);
     }
 
+    /** Whether it is the file of a draft's image, whoever added it. Never for a path that comes from the browser. */
+    public function exists(string $path): bool
+    {
+        return preg_match('#^' . preg_quote(self::DIRECTORY, '#') . '/[A-Za-z0-9-]+/[A-Za-z0-9]+\.[A-Za-z0-9]+$#D', $path) === 1
+            && $this->disk()->exists($path);
+    }
+
     public function url(string $path): string
     {
         return $this->disk()->url($path);
@@ -63,29 +67,6 @@ final class EditorDraftImages
     public function readStream(string $path): mixed
     {
         return $this->disk()->readStream($path);
-    }
-
-    /** Deletes the copies no draft uses any more, whichever way their draft went. */
-    public function prune(?CarbonImmutable $now = null): int
-    {
-        $before = ($now ?? CarbonImmutable::now('UTC'))->subMinutes(self::MINIMUM_AGE_MINUTES)->getTimestamp();
-        $deleted = 0;
-
-        foreach ($this->disk()->allFiles(self::DIRECTORY) as $path) {
-            if ($this->disk()->lastModified($path) > $before) {
-                continue;
-            }
-
-            if (EditorScratchDraft::query()->whereLike('payload', '%' . basename($path) . '%')->exists()) {
-                continue;
-            }
-
-            if ($this->disk()->delete($path)) {
-                $deleted++;
-            }
-        }
-
-        return $deleted;
     }
 
     private function directory(Authenticatable $user): string

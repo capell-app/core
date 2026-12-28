@@ -4,11 +4,14 @@ declare(strict_types=1);
 
 namespace Capell\Core\Actions;
 
+use Capell\Core\Actions\RuntimeRefresh\ForgetRoutesOfInactivePackageAction;
 use Capell\Core\Actions\RuntimeRefresh\RestartQueueWorkersAction;
 use Capell\Core\Data\PackageData;
 use Capell\Core\Enums\ListenerEnum;
 use Capell\Core\Events\PackageUninstalled;
+use Capell\Core\Exceptions\PackageCacheRebuildException;
 use Capell\Core\Exceptions\PackageMigrationCleanupException;
+use Capell\Core\Exceptions\PackageUninstallRefusedException;
 use Capell\Core\Facades\CapellCore;
 use Capell\Core\Support\Packages\ActiveThemeUninstallGuard;
 use Capell\Core\Support\Packages\PackageLifecycleRunner;
@@ -44,9 +47,9 @@ class UninstallPackageAction
 
         // Prevent uninstall if other installed packages depend on this one
         if (! CapellCore::canUninstallPackage($package->name)) {
-            $dependents = CapellCore::getDependentInstalledPackages($package->name)->pluck('name')->all();
-            throw new Exception(
-                sprintf("Plugin '%s' cannot be uninstalled because the following installed plugin(s) depend on it: ", $package->name) . implode(', ', $dependents) . '.',
+            throw PackageUninstallRefusedException::neededBy(
+                $package->name,
+                array_values(CapellCore::getDependentInstalledPackages($package->name)->map(static fn (PackageData $dependent): string => $dependent->name)->all()),
             );
         }
 
@@ -71,18 +74,25 @@ class UninstallPackageAction
         self::runMigrationCleanup($package, $retryCommand, dryRun: false);
 
         if ($delete && $package->getKind() === 'bundle') {
-            RemovePackageAction::run($package->name, requiresServerSideTooling: $requiresServerSideTooling);
-            DeleteExtensionDataAction::run($package);
-            self::finalizeUninstall($package);
+            try {
+                RemovePackageAction::run($package->name, requiresServerSideTooling: $requiresServerSideTooling);
+            } catch (PackageCacheRebuildException $exception) {
+                // The package is gone, so its data and its record go too before this is reported.
+                self::deleteDataAndFinalize($package);
+
+                throw $exception;
+            }
+
+            self::deleteDataAndFinalize($package);
 
             return;
         }
 
         if ($delete || $deleteData) {
-            DeleteExtensionDataAction::run($package);
+            self::deleteDataAndFinalize($package);
+        } else {
+            self::finalizeUninstall($package);
         }
-
-        self::finalizeUninstall($package);
 
         if ($delete) {
             RemovePackageAction::run($package->name, requiresServerSideTooling: $requiresServerSideTooling);
@@ -98,12 +108,24 @@ class UninstallPackageAction
         }
     }
 
+    private static function deleteDataAndFinalize(PackageData $package): void
+    {
+        DeleteExtensionDataAction::run($package);
+        self::finalizeUninstall($package);
+    }
+
     private static function finalizeUninstall(PackageData $package): void
     {
         CapellCore::markPackageUninstalled($package->name);
         RestartQueueWorkersAction::run();
-        CapellCore::clearCachedComponents();
-        CapellCore::subscriberManager()->notifySubscribers(ListenerEnum::PackageUninstalled, $package);
-        Event::dispatch(new PackageUninstalled($package));
+
+        try {
+            ForgetRoutesOfInactivePackageAction::run();
+        } finally {
+            // The package is off either way, so everybody who tidies up after it still has to hear.
+            CapellCore::clearCachedComponents();
+            CapellCore::subscriberManager()->notifySubscribers(ListenerEnum::PackageUninstalled, $package);
+            Event::dispatch(new PackageUninstalled($package));
+        }
     }
 }

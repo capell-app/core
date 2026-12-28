@@ -6,8 +6,13 @@ use Capell\Core\Facades\CapellCore;
 use Capell\Core\Support\Migration\MigrationFilesystemInterface;
 use Capell\Core\Tests\Support\Stubs\FakeMigrationFilesystem;
 use Capell\Core\Tests\Support\UninstallExtensionCommandDataDeleter;
+use Capell\Tests\Support\Fakes\FakeProcessFactory;
+use Capell\Tests\Support\OwnedApplicationPaths;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\File;
+use Symfony\Component\Console\Input\ArrayInput;
+use Symfony\Component\Console\Output\BufferedOutput;
 
 beforeEach(function (): void {
     CapellCore::clearPackages();
@@ -107,3 +112,48 @@ it('reports blocked migration paths and the exact retry command without claiming
 
     expect(CapellCore::isPackageInstalled('vendor/blocked-extension'))->toBeTrue();
 });
+
+it('says which extensions still need it, without a stack trace or a logged error', function (): void {
+    Exceptions::fake();
+    CapellCore::registerPackage('vendor/shared-extension');
+    CapellCore::registerPackage('vendor/dependent-extension');
+    CapellCore::getPackage('vendor/dependent-extension')->requirements = ['vendor/shared-extension'];
+    CapellCore::forcePackageInstalled('vendor/shared-extension');
+    CapellCore::forcePackageInstalled('vendor/dependent-extension');
+
+    // The whole command line, because that is what prints and reports what a command throws.
+    $exitCode = Artisan::handle(
+        new ArrayInput(['command' => 'capell:extension-uninstall', 'extension' => 'vendor/shared-extension', '--no-interaction' => true]),
+        $output = new BufferedOutput,
+    );
+
+    expect($exitCode)->toBe(1)
+        ->and($output->fetch())->toContain('vendor/shared-extension cannot be uninstalled because these installed extensions need it: vendor/dependent-extension. Uninstall those first')
+        ->not->toContain('Exception')
+        ->and(CapellCore::isPackageInstalled('vendor/shared-extension'))->toBeTrue();
+    Exceptions::assertNothingReported();
+});
+
+it('says which command to run and fails when the package cache could not be built after the package was removed', function (string $kind): void {
+    $paths = new OwnedApplicationPaths(app());
+    app()->useBootstrapPath($paths->root . '/bootstrap');
+    $environment = app()->environment();
+    app()->instance('env', 'production');
+    FakeProcessFactory::bind()->push(output: 'Package removed')->push(exitCode: 1);
+    CapellCore::registerPackage('vendor/example-extension', serviceProviderClass: UninstallExtensionCommandDataDeleter::class, path: $paths->root);
+    CapellCore::forcePackageInstalled('vendor/example-extension');
+    CapellCore::getPackage('vendor/example-extension')->kind = $kind;
+
+    try {
+        $exitCode = Artisan::call('capell:extension-uninstall', ['extension' => 'vendor/example-extension', '--delete-package' => true]);
+    } finally {
+        app()->instance('env', $environment);
+        $paths->restore();
+    }
+
+    expect($exitCode)->toBe(1)
+        ->and(Artisan::output())->toContain("Package 'vendor/example-extension' was removed", 'php artisan capell:package-cache')
+        // The package is gone, so the rest of the uninstall is finished as well.
+        ->and(CapellCore::isPackageInstalled('vendor/example-extension'))->toBeFalse()
+        ->and(UninstallExtensionCommandDataDeleter::$deletedPackages)->toBe(['vendor/example-extension']);
+})->with(['plugin', 'bundle']);

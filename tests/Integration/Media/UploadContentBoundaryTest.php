@@ -6,6 +6,7 @@ use Capell\Core\Exceptions\UploadContentRefusedException;
 use Capell\Core\Models\Media;
 use Capell\Core\Models\Page;
 use Capell\Core\Support\Media\StorableUploadRule;
+use Capell\Core\Support\Media\UploadContentPolicy;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
@@ -53,6 +54,37 @@ it('refuses an SVG that hides its script from a naive check', function (string $
     'markup that is not well formed' => ['<svg xmlns="http://www.w3.org/2000/svg"><script>'],
 ]);
 
+it('checks SVG files the way a browser reads them', function (string $svg, bool $accepted): void {
+    $refusal = resolve(UploadContentPolicy::class)->refusalForUpload(UploadedFile::fake()->createWithContent('logo.svg', $svg));
+
+    expect($refusal === null)->toBe($accepted);
+})->with([
+    'encoding' => ['<?xml version="1.0" encoding="UTF-7"?><svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>', false],
+    'another encoding' => ['<?xml version="1.0" encoding="iso-8859-1"?><svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>', true],
+    'font' => ['<svg xmlns="http://www.w3.org/2000/svg"><style>@font-face{font-family:a;src:url("https://example.com/a.woff2")}</style><text y="10">a</text></svg>', false],
+    'font in the file' => ['<svg xmlns="http://www.w3.org/2000/svg"><style>@font-face{font-family:a;src:url("data:font/woff2;base64,AAAA")}</style><text y="10">a</text></svg>', true],
+    'fill' => ['<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1" fill="url(https://example.com/a.svg#b)"/></svg>', false],
+    'fill in the file' => ['<svg xmlns="http://www.w3.org/2000/svg"><linearGradient id="fade"/><rect width="1" height="1" fill="url(\'#fade\')" transform="rotate(4)"/></svg>', true],
+    'style' => ['<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1" style="fill:url(/a.svg#b)"/></svg>', false],
+    'style, written another way' => ['<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1" style="fill:\\75 rl(https://example.com/a.svg#b)"/></svg>', false],
+    'style sheet, written another way' => ['<svg xmlns="http://www.w3.org/2000/svg"><style>@\\69mport "https://example.com/a.css";</style></svg>', false],
+    'named character' => ['<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg xmlns="http://www.w3.org/2000/svg" aria-label="Capell &copy; 2026"><rect width="1" height="1"/></svg>', false],
+    'usual characters' => ['<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg xmlns="http://www.w3.org/2000/svg" aria-label="Bed &amp; Breakfast &#169; 2026"><rect width="1" height="1"/></svg>', true],
+    'path of the file on a computer' => ['<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" inkscape:export-filename="C:\\40\\logo (1).png"><rect width="1" height="1"/></svg>', true],
+]);
+
+it('says that a font or picture has to be in the SVG file', function (string $locale, string $words): void {
+    app()->setLocale($locale);
+    $svg = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1" fill="url(https://example.com/a.svg#b)"/></svg>';
+
+    expect(resolve(UploadContentPolicy::class)->refusalForUpload(UploadedFile::fake()->createWithContent('logo.svg', $svg))?->getMessage())
+        ->toContain('logo.svg')
+        ->toContain($words);
+})->with([
+    'English' => ['en', 'a font or picture that is not in the file'],
+    'German' => ['de', 'eine Schrift oder ein Bild, das nicht in der Datei liegt'],
+]);
+
 it('accepts a design-tool SVG that is only a drawing', function (): void {
     $svg = <<<'SVG_WRAP'
     <?xml version="1.0" encoding="UTF-8"?>
@@ -90,3 +122,25 @@ it('keeps document types refused when a host adds them to the allow-list', funct
 
     expect($model->file_name)->toEndWith('.glb');
 });
+
+it('refuses a photo that does not open, in every upload box', function (string $name, string $contents): void {
+    $validator = Validator::make(
+        ['photo' => UploadedFile::fake()->createWithContent($name, $contents)],
+        ['photo' => [new StorableUploadRule]],
+    );
+
+    expect($validator->errors()->first('photo'))->toBe('"' . $name . '" was not uploaded: it is damaged or is not a photo. Open it on your computer, save it again as a JPG or PNG and upload that.');
+})->with([
+    'text' => ['notes.jpg', 'only words'],
+    'nothing' => ['empty.png', ''],
+    'the first bytes of a photo' => ['cut.JPEG', "\xFF\xD8\xFF\xE0"],
+]);
+
+it('accepts a photo that opens, and leaves kinds that PHP cannot read to the browser', function (string $name, string $contents): void {
+    expect(resolve(UploadContentPolicy::class)->refusalForUpload(UploadedFile::fake()->createWithContent($name, $contents)))->toBeNull();
+})->with([
+    'a photo' => fn (): array => ['photo.png', (string) UploadedFile::fake()->image('photo.png')->getContent()],
+    'a photo under the name of another kind' => fn (): array => ['photo.jpg', (string) UploadedFile::fake()->image('photo.png')->getContent()],
+    'a photo from a phone' => ['photo.heic', 'ftypheic'],
+    'a document' => ['notes.txt', 'only words'],
+]);

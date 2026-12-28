@@ -19,6 +19,7 @@ use Capell\Admin\Support\Bridges\AdminBridgeRegistry;
 use Capell\Admin\Support\CapellAdminManager;
 use Capell\Admin\Support\Dashboard\DashboardFilamentWidgetRegistry;
 use Capell\Admin\Support\Dashboard\OverviewStatRegistry;
+use Capell\Admin\Support\Editor\StoredHtml\StoredHtmlStateCast;
 use Capell\Admin\Support\Extensions\ExtensionManagementSurfaceRegistry;
 use Capell\Admin\Support\Extensions\ExtensionPageRegistry;
 use Capell\Admin\Support\Extensions\ExtensionsPageActionRegistry;
@@ -26,11 +27,15 @@ use Capell\Admin\Support\ImportEntryRegistry;
 use Capell\Admin\Support\Install\AdminPermissionSynchronizer;
 use Capell\Admin\Support\InstalledPanelRuntime;
 use Capell\Admin\Support\Livewire\ContainWidgetRenderFailure;
+use Capell\Admin\Support\Livewire\StoppedSave;
 use Capell\Admin\Support\LivewireRouteComponentClass;
 use Capell\Admin\Support\MarketingStudio\MarketingStudioActionRegistry;
 use Capell\Admin\Support\Notifications\AdminNotificationGroupRegistry;
 use Capell\Admin\Support\Pages\ResourcePageViewRegistry;
+use Capell\Admin\Support\Panels\LatePanelRegistry;
+use Capell\Admin\Support\Panels\LatePanels;
 use Capell\Admin\Support\Reports\ReportRegistry;
+use Capell\Admin\Support\Roles\HeldPermissionNames;
 use Capell\Admin\Support\UserMenu\UserMenuItemRegistry;
 use Capell\Admin\Support\Users\AccountQuestionMemo;
 use Capell\Admin\Support\VoltRouteComponent;
@@ -46,19 +51,24 @@ use Capell\Core\Models\Concerns\ExtensibleModel;
 use Capell\Core\Models\ExtensionQuarantine;
 use Capell\Core\Support\Activity\ActivityMaintenanceLock;
 use Capell\Core\Support\Activity\RootZoneTopLevelDomains;
+use Capell\Core\Support\Assets\FinishedStylesheetRegistry;
 use Capell\Core\Support\Assets\VendorAssetConditionRegistry;
 use Capell\Core\Support\BlueprintSubjectRegistry;
+use Capell\Core\Support\Cache\AfterSave;
 use Capell\Core\Support\Cache\CacheDependencyRegistry;
 use Capell\Core\Support\Cache\CapellCacheManager;
+use Capell\Core\Support\Cache\UnfinishedClearings;
 use Capell\Core\Support\Capabilities\CapabilityRegistry;
 use Capell\Core\Support\CapellCoreManager;
 use Capell\Core\Support\Components\ComponentRegistry;
 use Capell\Core\Support\ContentGraph\ContentGraphRegistry;
+use Capell\Core\Support\Database\ConcurrencyErrors;
 use Capell\Core\Support\Extensions\Deprecations;
 use Capell\Core\Support\Extensions\ExtensionContributionReceiptRegistry;
 use Capell\Core\Support\Extensions\ExtensionOrderingAudit;
 use Capell\Core\Support\Health\HealthCheckRegistry;
 use Capell\Core\Support\HostMonitor\SchedulerRunRecorder;
+use Capell\Core\Support\Install\ApplicationInstallation;
 use Capell\Core\Support\Install\InstallPatchRegistry;
 use Capell\Core\Support\Links\LinkableContentRegistry;
 use Capell\Core\Support\Makers\MakerRegistry;
@@ -74,14 +84,19 @@ use Capell\Core\Support\Migration\MigrationRootRegistry;
 use Capell\Core\Support\Models\ModelInterceptorRegistry;
 use Capell\Core\Support\OutboundEventRegistry;
 use Capell\Core\Support\PackageRegistry\CapellPackageRegistry;
+use Capell\Core\Support\PackageRegistry\UnloadablePackages;
 use Capell\Core\Support\Packages\ExtensionQuarantineGate;
 use Capell\Core\Support\Packages\InstalledRuntimeLifecycle;
 use Capell\Core\Support\Packages\PackageSurfaceRegistrar;
+use Capell\Core\Support\PageTree\PageTreeLock;
+use Capell\Core\Support\Permissions\AccessReadMemo;
 use Capell\Core\Support\Presentation\PresentationPresetRegistry;
 use Capell\Core\Support\Privacy\PrivacySubjectRegistry;
+use Capell\Core\Support\PublicRead\PublicListingRegistry;
 use Capell\Core\Support\PublicRead\PublicPageReadEligibilityRegistry;
 use Capell\Core\Support\PublicRead\PublicPageTextRegistry;
 use Capell\Core\Support\PublicRead\PublicReadWithdrawalSteps;
+use Capell\Core\Support\Publishing\PageReviewGuard;
 use Capell\Core\Support\Publishing\PublicationReadinessRegistry;
 use Capell\Core\Support\Publishing\ScheduledPublicationRegistry;
 use Capell\Core\Support\Redirects\PageUrlRedirectHitRecorder;
@@ -135,6 +150,7 @@ use Capell\Frontend\Support\View\ThemeChainResolver;
 use Capell\Frontend\Support\View\ThemeViewRegistrar;
 use Capell\Marketplace\Support\ProcessMarketplaceComposerRunner;
 use Capell\Marketplace\Support\ProcessMarketplaceComposerScriptRunner;
+use Filament\PanelRegistry;
 use InvalidArgumentException;
 
 /**
@@ -153,6 +169,7 @@ final class SingletonLifetimeInventory
             CapellCoreManager::class => CapellCoreManager::class,
             ThemePreviewContext::class => ThemePreviewContext::class,
             FrontendContextReader::class => FrontendState::class,
+            PanelRegistry::class => LatePanelRegistry::class,
         ];
     }
 
@@ -163,9 +180,11 @@ final class SingletonLifetimeInventory
     {
         return [
             // Core boot registration state.
+            FinishedStylesheetRegistry::class => self::boot('Packages register their finished stylesheets at boot; placing them only reads the registry.'),
             MigrationRootRegistry::class => self::boot('Companion packages register migration roots at boot; the registry is read-only afterwards.'),
             CapellPackageRegistry::class => self::boot('Package manifests are discovered once and invalidated only by explicit package mutation.'),
             InstalledRuntimeLifecycle::class => self::boot('Provider activation belongs to application wiring and must survive request and job resets; failures are referenced weakly.'),
+            UnloadablePackages::class => self::boot('Which packages this process runs without is settled while it starts, and stays so until it is reloaded.'),
             RuntimeRolePackageManifest::class => self::boot('The selected package graph and its lazy manifest cache are immutable process boot metadata.'),
             ModelInterceptorRegistry::class => self::boot('Model interceptors are package boot registrations.'),
             SubscriberRegistry::class => self::boot('Subscribers are package boot registrations.'),
@@ -177,6 +196,7 @@ final class SingletonLifetimeInventory
             ThemeChromeRegistry::class => self::boot('Theme chrome definitions are package boot registrations.'),
             LayoutViewRegistry::class => self::boot('Trusted layout view selectors are package boot registrations.'),
             ThemeInstallDefaultsRegistry::class => self::boot('Theme install defaults are package boot registrations.'),
+            ApplicationInstallation::class => self::boot('Whether Capell is installed belongs to the application, not to a request; a "no" is asked again after a minute, and the held-back boot registrations run once.'),
             InstallPatchRegistry::class => self::boot('Install patches are package boot registrations.'),
             ExtensionContributionReceiptRegistry::class => self::boot('Contribution receipts and boot contexts are package boot registrations.'),
             ExtensionOrderingAudit::class => self::boot('Ordering audit sources are package boot registrations and collect diagnostics from boot registries.'),
@@ -197,11 +217,15 @@ final class SingletonLifetimeInventory
             SignedPackageLicenceManifest::class => self::delegated('The package registry runtime flush clears the memoised package licence classifications.'),
             ExtensionCommercialPolicy::class => self::delegated('The package registry runtime flush clears the catalogue, package licences and installed code identity.'),
             CapellCacheManager::class => self::delegated('The core manager flushes this per-operation in-memory cache and the namespace generation read with it, after each Octane operation and before each queued job.'),
+            AfterSave::class => self::tagged('Cache work held for an open transaction goes with its commit or rollback, and what is left is dropped between operations.'),
+            AccessReadMemo::class => self::tagged('Holds a counter of what can change an answer about access, the tables such answers depend on and open transactions by connection. Answers are kept on the request object with the counter they were given at, and every operation and queued job moves it on.'),
+            UnfinishedClearings::class => self::tagged('Names only the rows of saves this process still has open; each goes at its commit or rollback, and the rest is dropped between operations.'),
             LockdownStore::class => self::tagged('Lockdown decisions are operation-derived and explicitly flushed.'),
             ExtensionQuarantineGate::class => self::tagged('The quarantined set is read once per boot cycle, forgotten on every quarantine write and flushed between operations.'),
             RollbackValidatorRegistry::class => self::boot('Rollback validators are package boot registrations.'),
             SettingsSchemaRegistry::class => self::boot('Settings schemas and metadata are package boot registrations.'),
             SiteAccessPolicyRegistry::class => self::boot('Site access policy providers are package boot registrations.'),
+            PublicListingRegistry::class => self::boot('Record types that can stay out of lists are package registrations; answers are read per call, never cached.'),
             PublicPageReadEligibilityRegistry::class => self::boot('Public-read eligibility contributors are package registrations; decisions are read per call, never cached.'),
             PublicPageTextRegistry::class => self::boot("Packages that can hide a page's own text are package registrations; the answer is read per call, never cached."),
             PublicReadWithdrawalSteps::class => self::boot('Public-read withdrawal steps are package boot registrations; each run reads the affected site from its caller.'),
@@ -218,6 +242,8 @@ final class SingletonLifetimeInventory
 
             // Admin boot registration state.
             InstalledPanelRuntime::class => self::boot("Applied extender entries, package middleware contributions, route middleware snapshots, reconciled and refused routes belong to each panel bootstrap, held through weak panel and route keys; panels synchronised after boot are kept by id, for match-time route coverage; route ownership lives on each route, not here. The replayed rendering route and the rendering identities belong to one request and are forgotten on Livewire's flush-state."),
+            LatePanels::class => self::boot('Whether the panels are made, and what waits for them, belongs to the start of the application. A server process makes them then, before its first request.'),
+            LatePanelRegistry::class => self::boot('The panels are made once for each application and hold no request state.'),
             AgentAdminToolRegistry::class => self::boot('Admin agent tools are package boot registrations and resolve actor scope per invocation.'),
             AgentAdminToolInvocationService::class => self::stateless('The invocation service retains only readonly registries and cache-backed confirmation collaborators.'),
             ExtensionPageRegistry::class => self::boot('Extension pages are package boot registrations.'),
@@ -287,14 +313,20 @@ final class SingletonLifetimeInventory
     {
         return [
             SiteOwnedHosts::class => 'Site-domain answers live in a WeakMap keyed by the request object and are dropped by the tagged per-operation reset, which also runs before every queued job because a worker keeps one request object for all of them.',
+            StoppedSave::class => 'The component whose save the database stopped is held only while handle() runs and cleared in finally before every return, retry and throw, so nothing outlives a form update or crosses requests.',
+            ConcurrencyErrors::class => 'A nesting counter, raised only inside whileTriedAgain() and lowered in finally. It names no request, person or record.',
             AccountQuestionMemo::class => 'The only static is a counter that goes up at every database write, commit, rollback and queued job, and holds no answer. Answers are kept on the request object under the ids of the people asked about, so the next request starts empty; a counter carried over can only make an answer be asked again, never reused.',
+            PageReviewGuard::class => 'The record whose dates an authorised publication change is writing, set only inside duringTransition(), which restores the previous value in finally, so nothing outlives the write or crosses requests.',
             SignalDispatchGuard::class => 'Weak application and fibre keys isolate in-flight reporting; finally releases completed dispatches without retaining request containers.',
             HasModelRelations::class => 'This trait provides a deliberate boot registry shared by every operation.',
             ActivityMaintenanceLock::class => 'The still-held check is set only while run() holds the lock and cleared before it returns or throws, so nothing outlives a rollup or prune or crosses requests.',
+            PageTreeLock::class => 'Connections whose change to the page tree is in progress, held weakly by the connection object. An entry is set only while run() holds the row lock and removed in finally, so nothing outlives a change or crosses requests.',
             PublicRenderDataScope::class => 'Render-local data set only inside during(), which restores the previous value in finally, so nothing outlives a public render or crosses requests.',
             StaticPageArtifactStore::class => 'Ownership lock files this process holds, set only while their flock is held and removed in finally, so a nested write re-enters its own lock and nothing outlives the write.',
             ApplyAdminHeaderSettings::class => 'Keyed weakly by the panel object: the global search provider class and position the panel was built with, captured on its first request before any header setting changes them. The value comes from panel configuration alone, never from a request, tenant or user, and a rebuilt panel starts afresh, so one request never answers for another.',
             ContainWidgetRenderFailure::class => 'Failed widgets and the method each widget is running are held in WeakMaps keyed by the Livewire component object, so an entry goes with its component at the end of the request; the render depth is incremented and decremented in finally. Livewire flush-state clears all three, so nothing carries from one request, tenant or user to the next.',
+            HeldPermissionNames::class => 'The names of the permissions a role holds, in a WeakMap keyed by the collection of permissions they were read from, so an entry goes with that collection and a role loaded again is read again.',
+            StoredHtmlStateCast::class => 'The text a rich text box wrote last, held in a WeakMap keyed by the form field object, so an entry goes with its form at the end of the request. A field never reads what another field wrote.',
             LivewireRouteComponentClass::class => 'Caches the class name of a compiled Livewire route component by its source path, so a process stops redeclaring the same anonymous class. An entry is reused only while the class is still declared and the source and compiled file modification times are unchanged; the name depends on that file alone, never on a request, tenant or user, so it carries no operation data and a changed file is recompiled.',
             VoltRouteComponent::class => 'Caches the class name of a Volt route component by its source path, so a process stops redeclaring the same anonymous class. An entry is reused only while the source file modification time is unchanged; the name depends on that file alone, never on a request, tenant or user, so it carries no operation data.',
             TableName::class => 'Holds the config repository of the current container only, behind a weak reference; a different container, or a rebind of config on that container, replaces it before the next read, and every value is still read live from it, so nothing from one request answers for another.',

@@ -107,6 +107,21 @@ it('activates an installed theme for the only site', function (): void {
         ->and($theme->refresh()->status)->toBeTrue();
 });
 
+it('saves each site, so that what follows the theme of a site hears of the change', function (): void {
+    $site = Site::factory()->create();
+    $theme = Theme::factory()->create(['key' => 'aurora', 'name' => 'Aurora']);
+    $heard = [];
+    Event::listen('eloquent.saved: ' . Site::class, function (Site $saved) use (&$heard): void {
+        if ($saved->wasChanged('theme_id')) {
+            $heard[$saved->getKey()] = $saved->theme_id;
+        }
+    });
+
+    artisanCommand('capell:theme:activate', ['theme' => 'aurora'])->assertExitCode(Command::SUCCESS);
+
+    expect($heard)->toBe([$site->getKey() => $theme->getKey()]);
+});
+
 it('keeps the colours and header settings of a theme that already exists', function (): void {
     Site::factory()->default()->create();
     $theme = Theme::factory()->create(['key' => 'aurora', 'name' => 'Aurora']);
@@ -251,14 +266,14 @@ it('prints no value from a failed save, because the error can carry every secret
 });
 
 it('refuses to change a locked setting and leaves its value alone', function (): void {
-    $before = resolve(CoreSettings::class)->default_locale;
-    resolve(SettingsRepository::class)->lockProperties('core', ['default_locale']);
+    $before = resolve(CoreSettings::class)->allowed_image_sources;
+    resolve(SettingsRepository::class)->lockProperties('core', ['allowed_image_sources']);
 
-    artisanCommand('capell:settings:set', ['setting' => 'core.default_locale', 'value' => 'zz'])
-        ->expectsOutputToContain('core.default_locale is locked')
+    artisanCommand('capell:settings:set', ['setting' => 'core.allowed_image_sources', 'value' => 'upload_media'])
+        ->expectsOutputToContain('core.allowed_image_sources is locked')
         ->assertExitCode(Command::FAILURE);
 
-    expect(resolve(CoreSettings::class)->refresh()->default_locale)->toBe($before);
+    expect(resolve(CoreSettings::class)->refresh()->allowed_image_sources)->toBe($before);
 });
 
 it('invalidates every site when a Theme Studio setting is changed from the command line', function (): void {

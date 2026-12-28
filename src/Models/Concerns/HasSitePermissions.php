@@ -5,13 +5,13 @@ declare(strict_types=1);
 namespace Capell\Core\Models\Concerns;
 
 use Capell\Core\Models\Site;
-use Capell\Core\Support\Permissions\GlobalAdminRequestState;
+use Capell\Core\Support\Permissions\AccessReadMemo;
 use Capell\Core\Support\Permissions\PermissionTeamContext;
-use Illuminate\Database\Connection;
 use Illuminate\Database\Eloquent\Builder;
-use Illuminate\Http\Request;
+use Illuminate\Database\Query\Builder as QueryBuilder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Spatie\Permission\Contracts\Role as RoleContract;
 use Spatie\Permission\Models\Role;
 use Spatie\Permission\PermissionRegistrar;
 
@@ -31,9 +31,17 @@ trait HasSitePermissions
     /**
      * Assign a role to this user scoped to the given site.
      * Safe to call multiple times — silently skips duplicate assignments.
+     *
+     * The role is stored with its site whether or not site teams are on. Only that site opens for them.
      */
     public function assignRoleForSite(Site $site, string|Role $role): void
     {
+        if (! resolve(PermissionRegistrar::class)->teams) {
+            $this->storeRoleWithoutTeams((int) $site->getKey(), $role);
+
+            return;
+        }
+
         PermissionTeamContext::run($site->getKey(), function () use ($role): void {
             $this->assignRole($role);
         }, $this);
@@ -42,16 +50,28 @@ trait HasSitePermissions
     /** Assign account-wide roles without inheriting a request's site context. */
     public function assignGlobalRole(string $role, string $guard = 'web'): void
     {
+        if (! resolve(PermissionRegistrar::class)->teams) {
+            $this->storeRoleWithoutTeams(null, Role::findOrCreate($role, $guard));
+
+            return;
+        }
+
         PermissionTeamContext::run(null, function () use ($role, $guard): void {
             $this->assignRole(Role::findOrCreate($role, $guard));
         }, $this);
     }
 
     /**
-     * Remove a role from this user for the given site.
+     * Remove a role from this user for the given site, and leave the same role on their other sites.
      */
     public function removeRoleForSite(Site $site, string|Role $role): void
     {
+        if (! resolve(PermissionRegistrar::class)->teams) {
+            $this->removeRoleWithoutTeams((int) $site->getKey(), $role);
+
+            return;
+        }
+
         PermissionTeamContext::run($site->getKey(), function () use ($role): void {
             $this->removeRole($role);
         }, $this);
@@ -165,41 +185,28 @@ trait HasSitePermissions
     }
 
     /**
-     * Returns true for an explicit null-team super-admin assignment.
+     * Returns true for an explicit null-team super-admin assignment. The answer is kept for the request until
+     * something is written that can change it.
      */
     public function isGlobalAdmin(): bool
     {
         $configured = config('capell.roles.super_admin', config('filament-shield.super_admin.name', 'super_admin'));
         $superAdminRole = is_string($configured) && $configured !== '' ? $configured : 'super_admin';
 
-        $request = app()->bound('request') ? resolve('request') : null;
         $connection = DB::connection();
 
-        // A named writer can reach the role database through a different
-        // connection. Recheck after any Laravel-tracked write.
-        if (! $request instanceof Request || $request->route() === null
-            || ! in_array($request->getRealMethod(), ['GET', 'HEAD'], true)
-            || GlobalAdminRequestState::hasDatabaseWrite($request)
-            || array_any(DB::getConnections(), static fn (Connection $resolved): bool => $resolved->hasModifiedRecords())) {
-            return $this->hasGlobalRole($superAdminRole);
-        }
-
-        $key = __METHOD__ . serialize([
-            $connection->getName(),
-            $connection->getDatabaseName(),
-            $this->getMorphClass(),
-            $this->getKey(),
-            $superAdminRole,
-        ]);
-        $result = $request->attributes->get($key);
-        if (is_bool($result)) {
-            return $result;
-        }
-
-        $result = $this->hasGlobalRole($superAdminRole);
-        $request->attributes->set($key, $result);
-
-        return $result;
+        return resolve(AccessReadMemo::class)->remember(
+            __METHOD__ . serialize([
+                $connection->getName(),
+                $connection->getDatabaseName(),
+                $this->getMorphClass(),
+                $this->getKey(),
+                $superAdminRole,
+                PermissionTeamContext::activeTeamId(),
+            ]),
+            [$this->getTable(), (new Site)->getTable()],
+            fn (): bool => $this->hasGlobalRole($superAdminRole),
+        );
     }
 
     /** Global account capabilities must be checked independently of the selected site. */
@@ -270,9 +277,10 @@ trait HasSitePermissions
      * that role is. Site-scoped managers must never reach these accounts.
      *
      * @param  Builder<static>  $query
+     * @param  list<string>  $except  Roles that only let somebody sign in, which everybody invited to a site holds.
      * @return Builder<static>
      */
-    protected function scopeWithoutGlobalRoles(Builder $query): Builder
+    protected function scopeWithoutGlobalRoles(Builder $query, array $except = []): Builder
     {
         $tableNames = config('permission.table_names', []);
         $modelHasRolesTable = is_array($tableNames) && is_string($tableNames['model_has_roles'] ?? null)
@@ -284,6 +292,58 @@ trait HasSitePermissions
         return $query->whereNotIn($this->qualifyColumn($this->getKeyName()), DB::table($modelHasRolesTable)
             ->whereIn('model_type', array_values(array_unique([static::class, $this->getMorphClass()])))
             ->whereNull($teamColumn)
+            ->when($except !== [], fn (QueryBuilder $rows): QueryBuilder => $rows->whereNotIn('role_id', Role::query()->whereIn('name', $except)->select('id')))
             ->select('model_id'));
+    }
+
+    /**
+     * Without site teams Spatie writes no site and treats a role held on one site as held already everywhere,
+     * so the assignment is written here, as the Users screens do.
+     */
+    private function storeRoleWithoutTeams(?int $siteId, string|RoleContract $role): void
+    {
+        $role = $this->getStoredRole($role);
+        $this->ensureModelSharesGuard($role);
+
+        $this->roleRowsWithoutTeams()->updateOrInsert([
+            'role_id' => $role->getKey(),
+            'model_type' => $this->getMorphClass(),
+            'model_id' => $this->getKey(),
+            $this->siteColumnOfRoles() => $siteId,
+        ]);
+
+        $this->forgetRolesRead();
+    }
+
+    private function removeRoleWithoutTeams(int $siteId, string|Role $role): void
+    {
+        $role = $this->getStoredRole($role);
+        $rows = fn (): QueryBuilder => $this->roleRowsWithoutTeams()
+            ->where('role_id', $role->getKey())
+            ->where('model_type', $this->getMorphClass())
+            ->where('model_id', $this->getKey());
+
+        // Earlier releases stored a role given for a site without that site.
+        if ($rows()->where($this->siteColumnOfRoles(), $siteId)->delete() === 0) {
+            $rows()->whereNull($this->siteColumnOfRoles())->delete();
+        }
+
+        $this->forgetRolesRead();
+    }
+
+    private function roleRowsWithoutTeams(): QueryBuilder
+    {
+        return DB::table((string) config('permission.table_names.model_has_roles', 'model_has_roles'));
+    }
+
+    private function siteColumnOfRoles(): string
+    {
+        return (string) config('permission.column_names.team_foreign_key', 'team_id');
+    }
+
+    private function forgetRolesRead(): void
+    {
+        $this->unsetRelation('roles')->unsetRelation('permissions');
+        $this->forgetWildcardPermissionIndex();
     }
 }

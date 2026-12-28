@@ -7,11 +7,9 @@ namespace Capell\Core\Actions\Upgrade;
 use Capell\Core\Actions\Packages\FindUnmetPackageRequirementsAction;
 use Capell\Core\Contracts\UpgradeReporter;
 use Capell\Core\Data\VersionAudit;
-use Capell\Core\Enums\Install\InstallMode;
 use Capell\Core\Exceptions\ForeignTableException;
-use Capell\Core\Facades\CapellCore;
 use Capell\Core\Support\Extensions\CapellExtensionApi;
-use Capell\Core\Support\Migration\MigrationFileScanner;
+use Capell\Core\Support\Permissions\HostUserType;
 use Composer\InstalledVersions;
 use Composer\Semver\Semver;
 use Illuminate\Console\Command;
@@ -46,9 +44,10 @@ final class ReportCapellUpgradeDryRunAction
         $this->reportPendingSchemaMigrations($reporter);
         $this->reportManifestAudit($composerVersions, $versionAudit, $manifestFindings, $reporter);
         $this->reportPublishedAdminViews($reporter);
+        $this->reportStoredPeople($reporter);
         $reporter->line('Back up the database before you upgrade. This report does not check for a backup.');
 
-        return $strict && ($requirements !== [] || $manifestFindings !== [] || ($versionAudit instanceof VersionAudit && $versionAudit->hasIssues()))
+        return $strict && ($requirements !== [] || $manifestFindings !== [] || ($versionAudit instanceof VersionAudit && $versionAudit->hasProblems()))
             ? Command::FAILURE
             : Command::SUCCESS;
     }
@@ -75,6 +74,23 @@ final class ReportCapellUpgradeDryRunAction
                     $reporter->line('  ' . $line);
                 }
             }
+        }
+
+        $reporter->newLine();
+    }
+
+    private function reportStoredPeople(UpgradeReporter $reporter): void
+    {
+        // Only an application's own panel can have them.
+        if (HostUserType::nameInUse() === null) {
+            return;
+        }
+
+        $reporter->line('<fg=blue;options=bold>What Capell stored about people</>');
+        $lines = RenameStoredPeopleAction::run(dryRun: true)->lines(dryRun: true);
+
+        foreach ($lines === [] ? [(string) __('capell-core::message.stored_people_none')] : $lines as $line) {
+            $reporter->line('  ' . $line);
         }
 
         $reporter->newLine();
@@ -174,29 +190,7 @@ final class ReportCapellUpgradeDryRunAction
         $reporter->line('<fg=blue;options=bold>Pending published host/application and package schema migrations</>');
         $this->reportMigrationNames($pending->published, $reporter);
         $reporter->line('<fg=blue;options=bold>Pending settings migrations</>');
-        $this->reportMigrationNames($this->pendingSettingsMigrations($repository->getRan()), $reporter);
-    }
-
-    /**
-     * The settings migrations the upgrade publishes and then runs: Core's, each installed package's and any already
-     * in the application. They are recorded beside the schema migrations.
-     *
-     * @param  array<array-key, string>  $ran
-     * @return array<string, string>
-     */
-    private function pendingSettingsMigrations(array $ran): array
-    {
-        $names = [...CapellCore::getSettingMigrations(), ...MigrationFileScanner::names(database_path('settings'), includeStubs: false)];
-        foreach (CapellCore::getInstalledPackages() as $package) {
-            if ($package->path !== null) {
-                array_push($names, ...MigrationFileScanner::names($package->path . '/database/settings'));
-            }
-        }
-
-        $pending = array_values(array_diff(InstallMode::withoutHostPermissionMigrations(array_values(array_unique($names))), $ran));
-        sort($pending);
-
-        return array_combine($pending, $pending);
+        $this->reportMigrationNames(ResolvePendingSettingsMigrationsAction::run($repository->getRan()), $reporter);
     }
 
     /** @param array<string, string> $migrations */
@@ -246,13 +240,29 @@ final class ReportCapellUpgradeDryRunAction
             return;
         }
 
+        if (! $versionAudit->hasHistory) {
+            $reporter->line('  No version is recorded yet. The first upgrade records them.');
+
+            return;
+        }
+
         if (! $versionAudit->hasIssues()) {
             $reporter->line('  Composer versions match the upgrade ledger.');
 
             return;
         }
 
+        if ($versionAudit->composerOnly !== [] && ! $versionAudit->addedSinceUpgrade) {
+            $reporter->error('  No full upgrade has finished with these packages, so their versions are not recorded. Run php artisan capell:upgrade.');
+        }
+
         foreach ($versionAudit->composerOnly as $package) {
+            if ($versionAudit->addedSinceUpgrade) {
+                $reporter->line(sprintf('  %s => %s — added since the last upgrade. The next one records its version.', $package, $composerVersions[$package] ?? 'unknown'));
+
+                continue;
+            }
+
             $reporter->error(sprintf('  %s => %s — Composer package has no ledger entry.', $package, $composerVersions[$package] ?? 'unknown'));
         }
 
