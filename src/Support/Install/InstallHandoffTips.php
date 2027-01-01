@@ -10,6 +10,7 @@ use Capell\Core\Data\Manifest\ExtensionInstallTipData;
 use Capell\Core\Data\NewUserData;
 use Capell\Core\Data\PackageData;
 use Capell\Core\Enums\Install\InstallMode;
+use Capell\Core\Facades\CapellCore;
 use Capell\Core\Support\Packages\PackageRoleResolver;
 use InvalidArgumentException;
 
@@ -30,7 +31,11 @@ final class InstallHandoffTips
 
     public const string KEY_FIRST_PAGE = 'first_page';
 
+    public const string KEY_DEMO = 'demo';
+
     public const string KEY_THEME = 'theme';
+
+    public const string KEY_QUEUE_WORKER = 'queue_worker';
 
     /** The guide every handoff points at for creating or editing the first page. */
     public const string FIRST_PAGE_GUIDE_URL = 'https://docs.capell.app/getting-started/create-your-first-page/';
@@ -66,6 +71,9 @@ final class InstallHandoffTips
         string $publicUrl,
         string $firstPageStatus,
         bool $addedPages = true,
+        ?string $applicationHomeRoute = null,
+        ?string $demoUrl = null,
+        bool $homeRouteUncertain = false,
     ): array {
         return $this->buildFor(new InstallHandoffFactsData(
             completed: $completed,
@@ -79,6 +87,9 @@ final class InstallHandoffTips
             existingAccount: $inputData->userId !== null && ! $inputData->newUser instanceof NewUserData,
             selectedThemeKey: $inputData->selectedThemeKey,
             selectedPackages: $selectedPackages,
+            applicationHomeRoute: $applicationHomeRoute,
+            demoUrl: $demoUrl,
+            homeRouteUncertain: $homeRouteUncertain,
         ));
     }
 
@@ -113,13 +124,31 @@ final class InstallHandoffTips
             $tips[] = $firstPage;
         }
 
+        if ($facts->demoContent && $facts->demoUrl !== null) {
+            $tips[] = $this->tip(self::KEY_DEMO, 'demo', ['url' => $facts->demoUrl]);
+        }
+
         $theme = $this->themeTip($facts);
 
         if ($theme !== null) {
             $tips[] = $theme;
         }
 
-        return [...$tips, ...$this->contentPackageTips($facts->selectedPackages)];
+        $tips = [...$tips, ...$this->contentPackageTips($facts->selectedPackages)];
+
+        if ($this->jobsWaitForAWorker()) {
+            $tips[] = $this->tip(self::KEY_QUEUE_WORKER, 'queue_worker');
+        }
+
+        return $tips;
+    }
+
+    /** A new Laravel application keeps its jobs in the database, and nothing in it works on them. */
+    private function jobsWaitForAWorker(): bool
+    {
+        $driver = config(sprintf('queue.connections.%s.driver', config()->string('queue.default', 'sync')));
+
+        return is_string($driver) && ! in_array($driver, ['sync', 'deferred', 'background', 'null'], true);
     }
 
     /**
@@ -149,7 +178,21 @@ final class InstallHandoffTips
      */
     private function firstPageTip(InstallHandoffFactsData $facts): ?array
     {
-        if ($facts->demoContent && in_array($facts->firstPageStatus, ['editable', 'present_unverified'], true)) {
+        // The application's own route for / was kept, so Capell's home page is published but nobody sees it there.
+        if ($facts->applicationHomeRoute !== null && ! InstallMode::isEmbedded() && in_array($facts->firstPageStatus, ['editable', 'present_unverified'], true)) {
+            // Without Frontend nothing shows Capell's pages, so taking the route out would leave the address empty.
+            return in_array('capell-app/frontend', $facts->selectedPackages, true) || CapellCore::isPackageInstalled('capell-app/frontend')
+                ? $this->tip(self::KEY_FIRST_PAGE, 'first_page_application_route', ['route' => $facts->applicationHomeRoute, 'url' => $facts->publicUrl])
+                : $this->tip(self::KEY_FIRST_PAGE, 'first_page_no_frontend', ['route' => $facts->applicationHomeRoute]);
+        }
+
+        // A nested route, a file that routes/web.php loads or a panel may answer / as well, and only a visit tells.
+        if ($facts->homeRouteUncertain && ! InstallMode::isEmbedded() && in_array($facts->firstPageStatus, ['editable', 'present_unverified'], true)) {
+            return $this->tip(self::KEY_FIRST_PAGE, 'first_page_uncertain', ['url' => $facts->publicUrl]);
+        }
+
+        // Demo pages with an address of their own get their own line; the home page is still the person's to write.
+        if ($facts->demoContent && $facts->demoUrl === null && in_array($facts->firstPageStatus, ['editable', 'present_unverified'], true)) {
             return $this->tip(self::KEY_FIRST_PAGE, 'first_page_demo', ['url' => $facts->publicUrl]);
         }
 
@@ -240,7 +283,12 @@ final class InstallHandoffTips
             'first_page_draft' => [__('capell-core::install.handoff.tips.first_page_draft.label'), __('capell-core::install.handoff.tips.first_page_draft.detail', $replace)],
             'first_page_missing' => [__('capell-core::install.handoff.tips.first_page_missing.label'), __('capell-core::install.handoff.tips.first_page_missing.detail', $replace)],
             'first_page_demo' => [__('capell-core::install.handoff.tips.first_page_demo.label'), __('capell-core::install.handoff.tips.first_page_demo.detail', $replace)],
+            'first_page_application_route' => [__('capell-core::install.handoff.tips.first_page_application_route.label'), __('capell-core::install.handoff.tips.first_page_application_route.detail', $replace)],
+            'first_page_uncertain' => [__('capell-core::install.handoff.tips.first_page_uncertain.label'), __('capell-core::install.handoff.tips.first_page_uncertain.detail', $replace)],
+            'first_page_no_frontend' => [__('capell-core::install.handoff.tips.first_page_no_frontend.label'), __('capell-core::install.handoff.tips.first_page_no_frontend.detail', $replace)],
+            'demo' => [__('capell-core::install.handoff.tips.demo.label'), __('capell-core::install.handoff.tips.demo.detail', $replace)],
             'theme' => [__('capell-core::install.handoff.tips.theme.label'), __('capell-core::install.handoff.tips.theme.detail', $replace)],
+            'queue_worker' => [__('capell-core::install.handoff.tips.queue_worker.label'), __('capell-core::install.handoff.tips.queue_worker.detail')],
             'package_blog' => [__('capell-core::install.handoff.tips.package_blog.label'), __('capell-core::install.handoff.tips.package_blog.detail', $replace)],
             'package_form_builder' => [__('capell-core::install.handoff.tips.package_form_builder.label'), __('capell-core::install.handoff.tips.package_form_builder.detail', $replace)],
             'package_events' => [__('capell-core::install.handoff.tips.package_events.label'), __('capell-core::install.handoff.tips.package_events.detail', $replace)],

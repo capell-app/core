@@ -8,6 +8,9 @@ use Capell\Core\Actions\Install\BuildInstallSummaryLinesAction;
 use Capell\Core\Actions\Install\DescribeInstallFirstPageStatusAction;
 use Capell\Core\Data\Install\InstallHandoffData;
 use Capell\Core\Data\Install\InstallStoppedStepData;
+use Capell\Core\Exceptions\InstallOutOfMemoryException;
+use Capell\Core\Support\Install\InstallHelp;
+use Capell\Core\Support\Install\InstallMemory;
 use Capell\Core\Support\Install\InstallRunState;
 use Illuminate\Console\OutputStyle;
 use Illuminate\Console\View\Components\Factory;
@@ -71,7 +74,7 @@ final class InstallCommandPresenter
         $components->twoColumnDetail('Doctor', $handoff->outcomes['doctor']);
         $components->twoColumnDetail('Admin URL', $handoff->urls['admin'] ?? 'Unavailable');
         $components->twoColumnDetail('Public URL', $handoff->urls['public']);
-        $components->twoColumnDetail('First page', DescribeInstallFirstPageStatusAction::run($handoff->firstPage['status'], $handoff->urls['admin'] !== null));
+        $components->twoColumnDetail('First page', DescribeInstallFirstPageStatusAction::run($handoff->firstPage['status'], $handoff->urls['admin'] !== null, $handoff->applicationHomeRoute !== null));
         $components->twoColumnDetail('Warnings', (string) ($handoff->warningCount ?? count($handoff->warnings)));
 
         if ($handoff->warnings !== []) {
@@ -102,7 +105,8 @@ final class InstallCommandPresenter
         }
     }
 
-    public function renderFailure(Throwable $throwable, OutputStyle $output): void
+    /** @param bool $namesStep Whether this run was at its steps. If not, the step that is noted belongs to an earlier run. */
+    public function renderFailure(Throwable $throwable, OutputStyle $output, ?string $resumeCommand = null, bool $namesStep = true): void
     {
         $message = trim($throwable->getMessage());
 
@@ -113,12 +117,24 @@ final class InstallCommandPresenter
             : OutputFormatter::escape(__('capell-core::install.failure.no_detail', ['exception' => $throwable::class])));
         $stopped = InstallRunState::stoppedStep();
 
-        if ($stopped instanceof InstallStoppedStepData) {
+        if ($throwable instanceof InstallOutOfMemoryException || InstallMemory::ranOut($message)) {
+            $output->writeln(OutputFormatter::escape(InstallMemory::advice($resumeCommand ?? $stopped->resumeCommand ?? 'php artisan capell:install')));
+
+            return;
+        }
+
+        if ($namesStep && $stopped instanceof InstallStoppedStepData) {
             $output->writeln(OutputFormatter::escape(__('capell-core::install.progress.stopped_at', ['step' => $stopped->label, 'key' => $stopped->key])));
             $output->writeln(OutputFormatter::escape($stopped->remediation()));
         }
 
         $output->writeln(OutputFormatter::escape(__('capell-core::install.failure.next_action')));
+    }
+
+    public function outputHelp(InstallHelp $help, OutputStyle $output): void
+    {
+        $output->newLine();
+        $output->writeln(OutputFormatter::escape($help->toText()));
     }
 
     private function outputTips(InstallHandoffData $handoff, OutputStyle $output): void

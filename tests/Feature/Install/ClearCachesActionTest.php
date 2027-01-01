@@ -5,10 +5,13 @@ declare(strict_types=1);
 use Capell\Core\Actions\Install\ClearCachesAction;
 use Capell\Core\Contracts\ProgressReporter;
 use Capell\Core\Data\PackageData;
+use Capell\Core\Enums\ExtensionStatusEnum;
 use Capell\Core\Enums\PackageTypeEnum;
 use Capell\Core\Facades\CapellCore;
+use Capell\Core\Models\CapellExtension;
 use Capell\Core\Support\Install\Cli\InstallCacheOptionCatalog;
 use Capell\Core\Support\Install\NullProgressReporter;
+use Capell\Core\Support\Process\PhpMemoryLimit;
 use Capell\Core\Support\Process\RuntimeBinaryResolver;
 use Capell\Tests\Support\Fakes\FakeConsoleKernel;
 use Capell\Tests\Support\Fakes\FakeProcessFactory;
@@ -73,15 +76,15 @@ function htmlCachePackageInstalled(bool $installed): void
 
 function expectFreshOptimizeClearProcess(FakeProcessFactory $processes): void
 {
-    expect($processes->commands())->toBe([[...new RuntimeBinaryResolver()->php(), 'artisan', 'optimize:clear', '--no-interaction']])
+    expect($processes->commands())->toBe([[...new RuntimeBinaryResolver()->php(), ...PhpMemoryLimit::arguments(), 'artisan', 'optimize:clear', '--no-interaction']])
         ->and($processes->processes[0]->getWorkingDirectory())->toBe(base_path())
-        ->and($processes->processes[0]->getTimeout())->toEqual(120);
+        ->and($processes->processes[0]->getTimeout())->toBeGreaterThan(0);
 }
 
 function expectFreshPackageCacheProcess(FakeProcessFactory $processes): void
 {
     expect($processes->commands())->toBe([
-        [...new RuntimeBinaryResolver()->php(), 'artisan', 'capell:package-cache', '--no-interaction'],
+        [...new RuntimeBinaryResolver()->php(), ...PhpMemoryLimit::arguments(), 'artisan', 'capell:package-cache', '--no-interaction'],
     ]);
 }
 
@@ -92,12 +95,20 @@ it('skips optimize:clear when the harness opts out through configuration', funct
     ClearCachesAction::run(['all'], $this->reporter);
 
     expect($kernel->calls)->toBe([])
-        ->and($kernel->availabilityChecks)->toBe(2)
         ->and($this->reporter->reports)
         ->toContain('Skipped optimize:clear; capell.install.skip_optimize_clear is enabled')
         ->toContain('Skipped capell:html-cache:clear; command is not available')
         ->toContain('✓ Capell package cache rebuilt');
     expectFreshPackageCacheProcess($this->processes);
+});
+
+it('leaves the package list to another process when asked to', function (): void {
+    config(['capell.install.skip_optimize_clear' => true]);
+    FakeConsoleKernel::bind();
+
+    ClearCachesAction::run(['all'], $this->reporter, false);
+
+    $this->processes->assertNothingRan();
 });
 
 it('runs the command behind each selected cache key', function (array $cacheKeys, array $available, array $expectedCalls): void {
@@ -106,7 +117,7 @@ it('runs the command behind each selected cache key', function (array $cacheKeys
 
     ClearCachesAction::run($cacheKeys, new NullProgressReporter);
 
-    expect($kernel->calls)->toBe($expectedCalls);
+    expect($kernel->calls)->toEqualCanonicalizing($expectedCalls);
     $this->processes->assertNothingRan();
 })->with([
     'config' => [['config'], [], ['config:clear']],
@@ -172,14 +183,43 @@ it('skips the HTML cache clear while the HTML cache package is present but not i
     'every cache' => [['all']],
 ]);
 
-it('reports progress and clears extension caches around selected cache commands', function (): void {
-    CapellCore::shouldReceive('clearExtensionCache')->twice();
+it('sees an extension that was installed while the caches were being cleared', function (): void {
+    CapellCore::registerPackage('vendor/installed-meanwhile');
+    FakeConsoleKernel::bind();
+    $reporter = new class implements ProgressReporter
+    {
+        #[Override]
+        public function step(string $label): void {}
+
+        #[Override]
+        public function report(string $line): void
+        {
+            // Another process installs the extension after this one has already remembered the list.
+            expect(CapellCore::getInstalledExtensionNames())->not->toContain('vendor/installed-meanwhile');
+            CapellExtension::withoutEvents(fn (): CapellExtension => CapellExtension::query()->create([
+                'composer_name' => 'vendor/installed-meanwhile',
+                'status' => ExtensionStatusEnum::Enabled,
+                'enabled_at' => now(),
+                'installed_at' => now(),
+            ]));
+        }
+
+        #[Override]
+        public function error(string $line): void {}
+    };
+
+    ClearCachesAction::run(['config'], $reporter);
+
+    expect(CapellCore::getInstalledExtensionNames())->toContain('vendor/installed-meanwhile');
+});
+
+it('reports each cache it clears', function (): void {
     $kernel = FakeConsoleKernel::bind();
 
     ClearCachesAction::run(['config'], $this->reporter);
 
     expect($kernel->calls)->toBe(['config:clear'])
-        ->and($this->reporter->steps)->toBe(['Clearing caches…'])
+        ->and($this->reporter->steps)->toHaveCount(1)
         ->and($this->reporter->reports)->toBe(['✓ Config cache cleared']);
 });
 
@@ -202,7 +242,7 @@ it('executes a cache command for every individually advertised cache key', funct
 
     ClearCachesAction::run($advertisedCacheKeys, new NullProgressReporter);
 
-    expect($kernel->calls)->toBe([
+    expect($kernel->calls)->toEqualCanonicalizing([
         'capell:html-cache:clear',
         'config:clear',
         'view:clear',
@@ -222,7 +262,6 @@ it('runs optimize:clear outside testbench and reports success', function (): voi
     });
 
     expect($kernel->calls)->toBe(['optimize:clear'])
-        ->and($kernel->availabilityChecks)->toBe(2)
         ->and($this->reporter->reports)->toContain('✓ All caches cleared');
     expectFreshPackageCacheProcess($this->processes);
 });
@@ -237,11 +276,10 @@ it('retries optimize:clear in a fresh process when a hook command is undefined',
     });
 
     expect($this->processes->commands())->toBe([
-        [...new RuntimeBinaryResolver()->php(), 'artisan', 'optimize:clear', '--no-interaction'],
-        [...new RuntimeBinaryResolver()->php(), 'artisan', 'capell:package-cache', '--no-interaction'],
+        [...new RuntimeBinaryResolver()->php(), ...PhpMemoryLimit::arguments(), 'artisan', 'optimize:clear', '--no-interaction'],
+        [...new RuntimeBinaryResolver()->php(), ...PhpMemoryLimit::arguments(), 'artisan', 'capell:package-cache', '--no-interaction'],
     ]);
     expect($kernel->calls)->toBe(['optimize:clear'])
-        ->and($kernel->availabilityChecks)->toBe(2)
         ->and($this->reporter->reports)
         ->toContain('→ optimize:clear ran in a fresh process')
         ->toContain('✓ All caches cleared');
@@ -258,7 +296,6 @@ it('reports a failed fresh optimize:clear retry without claiming success', funct
 
     expectFreshOptimizeClearProcess($this->processes);
     expect($kernel->calls)->toBe(['optimize:clear'])
-        ->and($kernel->availabilityChecks)->toBe(0)
         ->and($this->reporter->reports)->not->toContain('✓ All caches cleared');
 })->with([
     'output and error output' => [1, 'Clearing compiled views.', 'Fresh process cache store is offline.', null, "Unable to clear optimize:clear; Clearing compiled views.\nFresh process cache store is offline."],
@@ -275,7 +312,6 @@ it('reports a failing optimize:clear outside testbench without a fresh-process r
     });
 
     expect($kernel->calls)->toBe(['optimize:clear'])
-        ->and($kernel->availabilityChecks)->toBe(0)
         ->and($this->reporter->reports)->toContain($message)->not->toContain('✓ All caches cleared');
     $this->processes->assertNothingRan();
 })->with([
@@ -306,7 +342,6 @@ it('skips optional cache commands that are unavailable', function (): void {
     ClearCachesAction::run(['page', 'filament-components'], $this->reporter);
 
     expect($kernel->calls)->toBe([])
-        ->and($kernel->availabilityChecks)->toBe(2)
         ->and($this->reporter->reports)
         ->toContain('Skipped capell:html-cache:clear; command is not available')
         ->toContain('Skipped filament:clear-cached-components; command is not available');

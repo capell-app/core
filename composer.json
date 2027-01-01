@@ -1,6 +1,6 @@
 {
     "name": "capell-app/core",
-    "description": "Laravel CMS content, publishing, extension, install, and upgrade foundations for Capell.",
+    "description": "Content, publishing, extension, install, and upgrade foundations for Capell CMS. Part of capell-app/capell and installed with it.",
     "type": "library",
     "keywords": [
         "capell",
@@ -16,8 +16,8 @@
     "license": "MIT",
     "authors": [
         {
-            "name": "Howdu",
-            "email": "capell.app26@gmail.com",
+            "name": "Capell",
+            "email": "appcapello@gmail.com",
             "role": "Developer"
         }
     ],
@@ -53,11 +53,13 @@
         "symfony/routing": "^7.2|^8.0"
     },
     "conflict": {
-        "capell-app/admin": "<1.0.100",
+        "capell-app/admin": "<1.0.101",
         "capell-app/installer": "*",
         "capell-app/marketplace": "<1.0.100",
         "capell-app/navigation": "<=1.0.64",
-        "capell-app/theme-foundation": "<1.0.66"
+        "capell-app/password-policy": "<=1.1.19",
+        "capell-app/theme-foundation": "<=1.0.66",
+        "livewire/livewire": ">=4.3.2 <4.4.14"
     },
     "suggest": {
         "phpstan/phpstan": "Enables the opt-in extension-phpstan.neon rules that report use of @internal Capell classes and members."

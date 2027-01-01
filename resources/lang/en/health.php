@@ -8,6 +8,10 @@ return [
         'passed' => 'Installed extensions passed verification.',
         'failed' => 'Some installed extensions need attention: :issues',
     ],
+    'measured' => [
+        'files' => ':used of :limit files',
+        'megabytes' => ':used of :limit MB',
+    ],
     'migrations' => [
         'label' => 'Migrations are up to date',
         'passed' => 'All migrations have run and every required table exists.',
@@ -83,6 +87,15 @@ return [
         'entry' => ':surface is deprecated and is removed in :removal. Use :replacement instead.',
         'remediation' => 'Move each listed use to its replacement before upgrading past the removal.',
     ],
+    'slow_pages' => [
+        'label' => 'Slow pages',
+        'disabled' => 'Slow pages are not being counted.',
+        'none' => 'No page was slow in the last 7 days.',
+        'slowest' => 'Slowest in the last 7 days: :pages. Copies that Cloudflare or stored files answer are not counted.',
+        'page' => ':page :seconds s, once|:page :seconds s, :count times',
+        'update' => 'an action on :page :seconds s, once|an action on :page :seconds s, :count times',
+        'remediation' => 'Open Site health in the admin. It lists every slow page with the likely cause and what to do.',
+    ],
     'host_monitor' => [
         'label' => 'Server load',
         'disabled' => 'Server load monitoring is turned off.',
@@ -131,12 +144,13 @@ return [
     ],
     'queue_worker' => [
         'label' => 'Queue worker',
-        'not_checked' => 'The queue worker is checked in production only.',
+        'not_checked' => 'The queue worker is checked in production. Elsewhere, only jobs that wait in the database for more than 15 minutes are reported.',
         'sync' => 'Every monitored queue uses the sync driver, which runs jobs inside the request, so there is no worker to check.',
         'healthy' => 'A queue worker took a heartbeat job from :queues in the last 15 minutes.',
         'scheduler_stopped' => 'The queue worker cannot be checked while the scheduler is stopped, as the scheduler sends the heartbeat jobs. See the hosting platform check.',
         'stale' => 'No queue worker has taken a heartbeat job from :queues in 15 minutes: it is stopped or behind. Publishing, cache refreshes and installs on these queues wait until a worker runs.',
-        'waiting' => 'Jobs have waited more than 15 minutes for a worker on :queues.',
+        'waiting' => 'Jobs have waited more than 15 minutes for a worker on :queues. Emails, photo sizes and other background work wait with them.',
+        'waiting_remediation' => 'Run php artisan queue:work in a terminal and leave it running. It works through the jobs that wait, then takes new ones as they come.',
         'unknown_connection' => 'CAPELL_HEALTH_QUEUES names :queues on a queue connection that config/queue.php does not define, so no heartbeat is sent there. Correct the connection name.',
         'memory' => 'A queue worker holds almost all the memory it may use: :queues. Laravel stops a worker that reaches its limit, so jobs run slowly or wait.',
         'memory_remediation' => 'Start the worker with php -d memory_limit=640M and --memory=512, for example in its systemd or Supervisor file, then restart it.',

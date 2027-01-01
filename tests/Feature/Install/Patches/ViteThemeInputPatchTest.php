@@ -89,7 +89,7 @@ it('leaves vite.config.js alone when vite.config.filament.js builds the theme as
 });
 
 it('still registers the theme when vite.config.filament.js only mentions it in a comment', function (): void {
-    file_put_contents(base_path('vite.config.js'), "export default defineConfig({ plugins: [laravel({ input: ['resources/css/app.css'] })] });");
+    file_put_contents(base_path('vite.config.js'), "import { defineConfig } from 'vite';\nimport laravel from 'laravel-vite-plugin';\nexport default defineConfig({ plugins: [laravel({ input: ['resources/css/app.css'] })] });");
     file_put_contents(base_path('vite.config.filament.js'), <<<'JS'
 // TODO restore resources/css/filament/admin/theme.css
 export default defineConfig({
@@ -102,7 +102,10 @@ JS);
 
     $patch->apply();
 
-    expect(file_get_contents(base_path('vite.config.js')))->toContain("input: ['resources/css/app.css', 'resources/css/filament/admin/theme.css']");
+    expect(JavascriptFixture::viteInputs(base_path('vite.config.js')))->toBe([
+        'resources/css/app.css',
+        'resources/css/filament/admin/theme.css',
+    ]);
 });
 
 it('preserves an existing Filament theme input', function (): void {
@@ -112,6 +115,63 @@ it('preserves an existing Filament theme input', function (): void {
     );
 
     expect((new ViteThemeInputPatch)->probe())->toBe(PatchStatus::AlreadyApplied);
+});
+
+it('builds the admin theme when vite.config.js names it only in a comment', function (string $inputs): void {
+    file_put_contents(base_path('vite.config.js'), <<<JS
+import { defineConfig } from 'vite';
+import laravel from 'laravel-vite-plugin';
+
+export default defineConfig({
+    plugins: [
+        laravel({
+            {$inputs}
+            refresh: ['app/**/*.php', 'resources/views/**'],
+        }),
+    ],
+});
+JS);
+
+    $patch = new ViteThemeInputPatch;
+    expect($patch->probe())->toBe(PatchStatus::Applicable);
+
+    $patch->apply();
+
+    expect(JavascriptFixture::viteInputs(base_path('vite.config.js')))->toBe([
+        'resources/css/app.css',
+        'resources/js/app.js',
+        'resources/css/filament/admin/theme.css',
+    ])->and($patch->probe())->toBe(PatchStatus::AlreadyApplied);
+})->with([
+    'a note above the inputs' => ["// TODO: add resources/css/filament/admin/theme.css\n            input: ['resources/css/app.css', 'resources/js/app.js'],"],
+    'an earlier list of inputs' => ["// input: ['resources/css/app.css', 'resources/css/filament/admin/theme.css'],\n            input: ['resources/css/app.css', 'resources/js/app.js'],"],
+    'a line that is switched off at the end of the list' => ["input: [\n                'resources/css/app.css',\n                'resources/js/app.js',\n                // 'resources/css/filament/admin/theme.css',\n            ],"],
+    'a note behind the last input' => ["input: [\n                'resources/css/app.css',\n                'resources/js/app.js' // then ['resources/css/filament/admin/theme.css']\n            ],"],
+    'a block between the inputs' => ["input: ['resources/css/app.css', /* 'resources/css/filament/admin/theme.css', */ 'resources/js/app.js'],"],
+]);
+
+it('leaves a vite.config.js alone that builds the theme, also when a comment names it too', function (string $config): void {
+    file_put_contents(base_path('vite.config.js'), $config);
+
+    $patch = new ViteThemeInputPatch;
+
+    expect($patch->probe())->toBe(PatchStatus::AlreadyApplied)
+        ->and(fn () => $patch->apply())->toThrow(RuntimeException::class)
+        ->and(file_get_contents(base_path('vite.config.js')))->toBe($config);
+})->with([
+    'beside a comment' => ["// resources/css/filament/admin/theme.css is the admin\nexport default { input: ['resources/css/app.css', 'resources/css/filament/admin/theme.css'] };"],
+    'behind patterns and an address that look like comments' => ["export default { refresh: ['app/**', 'lang/**/*.php'], base: 'https://example.test', input: ['resources/css/app.css', 'resources/css/filament/admin/theme.css'] };"],
+]);
+
+it('leaves a list of inputs alone when a file name in it has brackets', function (): void {
+    $config = "export default { input: ['resources/css/app.css', 'resources/js/pages/[id].js'] };";
+    file_put_contents(base_path('vite.config.js'), $config);
+
+    $patch = new ViteThemeInputPatch;
+
+    expect($patch->probe())->toBe(PatchStatus::Customised)
+        ->and(fn () => $patch->apply())->toThrow(RuntimeException::class)
+        ->and(file_get_contents(base_path('vite.config.js')))->toBe($config);
 });
 
 it('does not rewrite a customised Vite configuration without a Laravel input array', function (): void {

@@ -18,14 +18,18 @@ use Capell\Core\EventSourcing\Rollback\RollbackIssueData;
 use Capell\Core\EventSourcing\Rollback\RollbackService;
 use Capell\Core\EventSourcing\Serializers\PageStateSerializer;
 use Capell\Core\Models\Language;
+use Capell\Core\Models\Layout;
 use Capell\Core\Models\Page;
 use Capell\Core\Models\PageRevision;
 use Capell\Core\Models\PageUrl;
 use Capell\Core\Models\PageWorkflowState;
 use Capell\Core\Models\Site;
 use Capell\Core\Models\Translation;
+use Capell\Core\Support\TableName;
 use Capell\Core\Support\Url\PageUrlRewriteContext;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Events\QueryExecuted;
+use Illuminate\Database\Events\TransactionBeginning;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 
@@ -154,7 +158,7 @@ it('answers at its address after a restore when the page moved away and back bef
         return resolve(RollbackService::class)->currentVersion($page->uuid);
     };
     $addressAfterRestoring = function (int $version) use ($page): array {
-        ApplyRollbackAction::run($page->refresh(), $version);
+        ApplyRollbackAction::run($page->refresh(), $version, restoreAddress: true);
 
         return $page->pageUrls()->whereNull('type')->pluck('url')->all();
     };
@@ -195,6 +199,31 @@ it('rebuilds the canonical url when restoring a revision captured before url cre
     expect($resolution->found())->toBeTrue()
         ->and($resolution->page?->getKey())->toBe($page->getKey())
         ->and($resolution->fields->url)->toBe('/original-url');
+});
+
+it('brings the words of a version back while its layout and parent page are in the bin', function (): void {
+    $parent = Page::factory()->withTranslations()->createOne();
+    $page = Page::factory()->site($parent->site)->createOne(['parent_id' => $parent->getKey()]);
+    $words = Translation::factory()->translatable($page)->language($page->site->language)->slug('about')->createOne(['content' => '<p>First words</p>']);
+    recordRevisionFor($page->refresh());
+    $version = resolve(RollbackService::class)->currentVersion($page->uuid);
+    $oldLayout = $page->layout;
+
+    $layout = Layout::factory()->createOne();
+    $page->update(['parent_id' => null, 'layout_id' => $layout->getKey()]);
+    $words->refresh()->update(['content' => '<p>Later words</p>']);
+    recordRevisionFor($page->refresh());
+    $address = $page->pageUrls()->whereNull('type')->value('url');
+    Layout::query()->whereKey($oldLayout?->getKey())->delete();
+    $parent->delete();
+
+    $preview = ApplyRollbackAction::run($page->refresh(), $version);
+
+    expect($page->refresh()->translations()->firstOrFail()->content)->toBe('<p>First words</p>')
+        ->and($page->layout_id)->toBe($layout->getKey())
+        ->and($page->parent_id)->toBeNull()
+        ->and($page->pageUrls()->whereNull('type')->value('url'))->toBe($address)
+        ->and(array_column($preview->warnings(), 'code'))->toContain('version_layout_stays', 'version_place_stays');
 });
 
 it('surfaces an empty-url-snapshot collision as a blocked rollback', function (): void {
@@ -240,7 +269,7 @@ it('surfaces an empty-url-snapshot collision as a blocked rollback', function ()
     $rollbackBlocked = null;
 
     try {
-        ApplyRollbackAction::run($pageA->fresh(), $targetVersion);
+        ApplyRollbackAction::run($pageA->fresh(), $targetVersion, restoreAddress: true);
     } catch (RollbackBlocked $exception) {
         $rollbackBlocked = $exception;
     }
@@ -399,10 +428,82 @@ it('blocks a rollback whose url would collide with another page', function (): v
         'url' => 'shared-slug',
     ]);
 
-    $preview = BuildRollbackPreviewAction::run($pageA->fresh(), $targetVersion);
+    $preview = BuildRollbackPreviewAction::run($pageA->fresh(), $targetVersion, restoreAddress: true);
 
     expect($preview->isBlocked())->toBeTrue();
     expect($preview->blockingIssues()[0]->code)->toBe('page_url_conflict');
+});
+
+it('does not go back to an address that another page takes after the preview was read', function (): void {
+    $language = Language::factory()->create();
+    $page = Page::factory()->create();
+    Model::withoutEvents(
+        fn (): Translation => Translation::factory()
+            ->translatable($page)
+            ->language($language)
+            ->slug('shared-slug')
+            ->createOne(),
+    );
+    $address = PageUrl::factory()->create([
+        'pageable_type' => $page->getMorphClass(),
+        'pageable_id' => $page->getKey(),
+        'site_id' => $page->site_id,
+        'language_id' => $language->id,
+        'url' => 'shared-slug',
+    ]);
+    recordRevisionFor($page);
+    $targetVersion = resolve(RollbackService::class)->currentVersion($page->uuid);
+    $address->forceFill(['url' => 'moved-slug'])->save();
+    recordRevisionFor($page);
+    $other = Page::factory()->site($page->site_id)->create();
+    $isTaken = false;
+
+    // The preview is read before the transaction, so this is the moment in between.
+    Event::listen(TransactionBeginning::class, static function () use (&$isTaken, $other, $language): void {
+        if ($isTaken) {
+            return;
+        }
+
+        $isTaken = true;
+        PageUrl::factory()->create([
+            'pageable_type' => $other->getMorphClass(),
+            'pageable_id' => $other->getKey(),
+            'site_id' => $other->site_id,
+            'language_id' => $language->id,
+            'url' => 'shared-slug',
+        ]);
+    });
+
+    expect(fn (): mixed => ApplyRollbackAction::run($page->fresh(), $targetVersion, restoreAddress: true))->toThrow(RollbackBlocked::class)
+        ->and($isTaken)->toBeTrue()
+        ->and($address->fresh()->url)->toBe('moved-slug');
+});
+
+it('waits for its turn in the page tree before it holds an address, when a version is of another place', function (): void {
+    $parent = Page::factory()->createOne();
+    $page = Page::factory()->parent($parent)->createOne();
+    Translation::factory()->translatable($page)->language($page->site->language)->slug('about')->createOne();
+    recordRevisionFor($page);
+    $targetVersion = resolve(RollbackService::class)->currentVersion($page->uuid);
+    $page->forceFill(['parent_id' => null])->save();
+    recordRevisionFor($page);
+    $outside = DB::transactionLevel();
+    $queries = [];
+
+    DB::listen(static function (QueryExecuted $query) use (&$queries, $outside): void {
+        if ($query->connection->transactionLevel() > $outside) {
+            $queries[] = $query->sql;
+        }
+    });
+
+    ApplyRollbackAction::run($page->fresh(), $targetVersion, acceptPartial: true, restoreAddress: true);
+
+    $turn = array_find_key($queries, static fn (string $sql): bool => str_contains($sql, TableName::resolve('site_domain_claim_locks')));
+    $address = array_find_key($queries, static fn (string $sql): bool => str_contains($sql, TableName::resolve('page_urls')));
+
+    expect($page->fresh()->parent_id)->toBe($parent->getKey())
+        ->and($turn)->not->toBeNull()
+        ->and($address)->toBeGreaterThan($turn);
 });
 
 it('projects a publish onto the workflow read model and visible_from', function (): void {

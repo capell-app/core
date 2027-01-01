@@ -6,6 +6,7 @@ namespace Capell\Core\Support\PageTree;
 
 use Capell\Core\Enums\Database\DatabaseFamily;
 use Capell\Core\Exceptions\PageTreeBusyException;
+use Capell\Core\Exceptions\UnsupportedDatabaseDriver;
 use Capell\Core\Support\Database\DatabasePlatformRegistry;
 use Capell\Core\Support\Database\QueryDialects\LockWaitStatements;
 use Capell\Core\Support\TableName;
@@ -14,6 +15,7 @@ use Illuminate\Database\Connection;
 use Illuminate\Database\DeadlockException;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Str;
+use PDOException;
 use Throwable;
 use WeakMap;
 
@@ -79,10 +81,50 @@ final class PageTreeLock
         }
     }
 
+    /**
+     * Wait for the database before a transaction that has just begun reads anything. SQLite has one writer at a time, and
+     * refuses at once, without waiting, when a transaction that has read something wants to write while another writes.
+     *
+     * @throws PageTreeBusyException
+     */
+    public static function waitToBegin(Connection $connection): void
+    {
+        if ($connection->transactionLevel() === 1 && self::isSqlite($connection)) {
+            self::waitForSqlite($connection, 'COMMIT', 'BEGIN IMMEDIATE TRANSACTION');
+        }
+    }
+
+    /**
+     * The same wait before a change that needs no transaction. The other databases wait by themselves.
+     *
+     * @throws PageTreeBusyException
+     */
+    public static function waitUntilFree(Connection $connection): void
+    {
+        if ($connection->transactionLevel() === 0 && self::isSqlite($connection)) {
+            self::waitForSqlite($connection, 'BEGIN IMMEDIATE TRANSACTION', 'ROLLBACK');
+        }
+    }
+
     /** Whether the change in progress on this connection is the one whose turn it is. */
     public static function isHeld(Connection $connection): bool
     {
         return self::held()->offsetExists($connection);
+    }
+
+    private static function waitForSqlite(Connection $connection, string ...$statements): void
+    {
+        $previousWait = self::shortenWait($connection);
+
+        try {
+            foreach ($statements as $statement) {
+                $connection->getPdo()->exec($statement);
+            }
+        } catch (PDOException $pdoException) {
+            throw self::shouldTryAgain($pdoException, nested: false) ? new PageTreeBusyException($pdoException) : $pdoException;
+        } finally {
+            self::restoreWait($connection, $previousWait);
+        }
     }
 
     /** @return WeakMap<Connection, true> */
@@ -92,14 +134,15 @@ final class PageTreeLock
     }
 
     /**
-     * After a deadlock the database has undone the caller's transaction too, and Laravel can only run that
-     * again if it still sees a deadlock, so inside a transaction only a wait that ran out is reworded.
+     * After a deadlock, or when a newer MariaDB finds a row changed since it was read, the database has undone
+     * the caller's transaction too, and Laravel can only run that again if it still sees that error, so inside
+     * a transaction only a wait that ran out is reworded.
      */
     private static function shouldTryAgain(Throwable $exception, bool $nested): bool
     {
         $waited = Str::contains($exception->getMessage(), ['Lock wait timeout exceeded', 'canceling statement due to lock timeout', 'database is locked', 'database table is locked']);
 
-        return $waited || (! $nested && Str::contains($exception->getMessage(), ['Deadlock found', 'deadlock detected']));
+        return $waited || (! $nested && Str::contains($exception->getMessage(), ['Deadlock found', 'deadlock detected', 'Record has changed since last read']));
     }
 
     /** The wait the session had before, or null when it was already short enough. */
@@ -149,6 +192,16 @@ final class PageTreeLock
             DatabaseFamily::PostgreSql => LockWaitStatements::POSTGRES_SET,
             DatabaseFamily::Sqlite => LockWaitStatements::SQLITE_SET,
         }, $wait));
+    }
+
+    /** A host can have a connection of its own to a database that Capell does not know; there is nothing to wait for there. */
+    private static function isSqlite(Connection $connection): bool
+    {
+        try {
+            return self::family($connection) === DatabaseFamily::Sqlite;
+        } catch (UnsupportedDatabaseDriver) {
+            return false;
+        }
     }
 
     private static function family(Connection $connection): DatabaseFamily

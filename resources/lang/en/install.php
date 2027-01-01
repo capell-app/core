@@ -30,7 +30,7 @@ return [
     'embedded' => [
         'force_refused' => '--panel installs into an application that is already running and never deletes data, so it cannot be combined with --force.',
         'option_refused' => ':option cannot be combined with --panel. Install Capell into the panel first, then add extensions and themes from Admin.',
-        'panel_unknown' => 'No single Filament panel provider in app/Providers/Filament matches ":panel". Panels found: :panels.',
+        'panel_unknown' => 'No single Filament panel provider in app/Providers/Filament matches ":panel". Panels found: :panels. Pass one of them with --panel.',
         'admin_email_required' => '--panel needs --admin-email with the email of an existing account. Capell never adds accounts to the host application.',
         'admin_email_unknown' => 'No account uses :email. Pass the email of an existing account with --admin-email. Capell never adds accounts to the host application.',
         'already_installed' => 'Capell is already installed into the :panel panel. Nothing was changed.',
@@ -38,7 +38,7 @@ return [
         'config_cached' => "The configuration is cached, so the install steps would not see CAPELL_PANEL_MODE=embedded and would change the host's roles. Run php artisan config:clear, then run the command again.",
         'mode_env_missing' => 'This application has no .env file. Set CAPELL_PANEL_MODE=embedded in its environment, then run the command again.',
         'mode_set' => '✓ Set CAPELL_PANEL_MODE=embedded in .env',
-        'patch_no_target' => 'The panel provider could not be found.',
+        'patch_no_target' => 'The panel provider could not be found. Check the panel that --panel names, then run the command again.',
         'patch_customised' => 'The panel already registers CapellAdminPlugin without ->embedded(), or its panel() method is not a single return $panel->... chain. Add ->plugin(CapellAdminPlugin::make()->embedded()) to it by hand, then run the command again.',
         'starter_users_refused' => '{1} Skipped :count starter account: an embedded install never adds accounts to the host application.|[2,*] Skipped :count starter accounts: an embedded install never adds accounts to the host application.',
         'intro' => 'Installing Capell into the :panel panel (:path).',
@@ -72,7 +72,22 @@ return [
         'last_output' => 'Last output before the failure:',
         'stopped_at' => 'Installation stopped at ":step" (:key).',
     ],
+    'memory' => [
+        'ran_out' => 'PHP ran out of memory at ":step". It may use :limit.',
+        'advice' => 'Run this to go on where the installation stopped, with more memory: :command',
+    ],
+    'closing' => [
+        'application' => 'Finish the application files',
+        'assets' => 'Build the styles and scripts',
+        'error_page_records' => 'Make the error page',
+        'error_pages' => 'Store the error pages',
+        'caches' => 'Clear caches',
+        'package_list' => 'Make the package list',
+    ],
+    'step_stopped' => 'The step ":step" was cut off (exit code :code).',
+    'step_not_for_people' => 'php artisan capell:install runs this command itself, once for each step. Run that one instead.',
     'recovery' => [
+        'goes_on' => 'Going on where the installation stopped: :count finished package steps are not repeated.',
         'failed' => 'Installation stopped at :step.',
         'completed' => ':count steps completed: :steps',
         'assets' => 'Package setup is complete. Retry only frontend preparation and assets: :command. This does not repeat demo content setup.',
@@ -97,6 +112,10 @@ return [
         'body' => 'Paste these lines at the top of the class body:',
         'replaces' => 'Your own trait has these methods too, and the admin needs its versions. What yours do stops applying: :methods.',
         'rerun' => 'Then run php artisan capell:install again.',
+    ],
+    'user_key' => [
+        'not_a_number' => 'The id column of your users table does not hold whole numbers. Capell stores that number with what a person makes or changes, so it cannot be installed where users have UUID or ULID keys.',
+        'new_project' => 'In a project without data, use $table->id() in the migration of the users table and run php artisan migrate:fresh. Then run php artisan capell:install again.',
     ],
     'failure' => [
         'title' => 'Capell installation failed.',
@@ -179,6 +198,8 @@ return [
         'needs_admin' => 'A new administrator signs in with a one-time link from Capell Admin. Add capell-app/admin to --packages, or pass --admin-email for an existing account.',
     ],
     'existing' => [
+        'changed' => 'The installation database changed since the installation stopped, and not by the installer, so it cannot safely go on. To delete all tables and data and start again, run php artisan capell:install --force.',
+        'running' => 'Another capell:install is open in this application, at work or waiting for an answer. Finish it or stop it, then run the command again.',
         'refused' => 'Capell is already installed here. Pass --force to delete all tables and data and install again.',
         'next' => 'To update an installed site instead, run php artisan capell:upgrade.',
     ],
@@ -303,6 +324,7 @@ return [
             'first_page' => [
                 'editable' => 'Published, and you can edit it in Admin',
                 'present_unverified' => 'Published. Admin will offer its edit link from the next request',
+                'application_route' => 'Published, but your application has its own page at that address',
                 'not_served' => 'Ready to edit in Admin. Visitors do not see it yet',
                 'present_unverified_no_admin' => 'Published. No Admin panel is installed to edit it',
                 'draft' => 'Created but not published yet',
@@ -364,11 +386,31 @@ return [
             ],
             'first_page_demo' => [
                 'label' => 'Your site',
-                'detail' => 'Demo content is seeded at :url. Explore it under Admin → Pages, then replace it with your own.',
+                'detail' => 'Demo content is seeded. See every page under Admin → Pages. Your home page is :url.',
+            ],
+            'first_page_application_route' => [
+                'label' => 'Your site',
+                'detail' => ":route answers / with your application's own page. Take that route out to show Capell's home page at :url",
+            ],
+            'first_page_uncertain' => [
+                'label' => 'Your site',
+                'detail' => 'Your home page is ready for :url. If you see another page there, another route of your application answers / first: look in routes/web.php, the files it loads, and your panels.',
+            ],
+            'first_page_no_frontend' => [
+                'label' => 'Your site',
+                'detail' => ":route answers / with your application's own page. Visitors see Capell's pages once capell-app/frontend is installed.",
+            ],
+            'demo' => [
+                'label' => 'Demo',
+                'detail' => 'The demo content is at :url. Explore it, then replace it with your own.',
             ],
             'theme' => [
                 'label' => 'Theme',
                 'detail' => ':package is active. Switch or adjust it under Admin → Themes.',
+            ],
+            'queue_worker' => [
+                'label' => 'Worker',
+                'detail' => 'Run php artisan queue:work in a second terminal and leave it running: emails and photo sizes wait for it.',
             ],
             'package_blog' => [
                 'label' => 'Blog',

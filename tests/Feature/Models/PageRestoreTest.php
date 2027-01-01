@@ -167,6 +167,25 @@ it('restores page urls and translations with the page', function (): void {
         ->and($translation->fresh()->trashed())->toBeFalse();
 });
 
+it('leaves a translation that was removed before the page was deleted in the bin', function (): void {
+    $english = Language::factory()->english()->createOne();
+    $french = Language::factory()->french()->createOne();
+    $site = Site::factory()->withTranslations()->createOne(['language_id' => $english->getKey()]);
+    $page = Page::factory()->site($site)->createOne();
+    $kept = Translation::factory()->translatable($page)->language($english)->createOne(['title' => 'About Capell']);
+    $removed = Translation::factory()->translatable($page)->language($french)->createOne(['title' => 'A propos de Capell']);
+
+    // Somebody takes the French version off the page; a day later the page is deleted and brought back.
+    $removed->delete();
+    $this->travel(1)->days();
+    $page->delete();
+    Page::query()->withTrashed()->whereKey($page->getKey())->firstOrFail()->restore();
+
+    expect($page->fresh()->trashed())->toBeFalse()
+        ->and($kept->fresh()->trashed())->toBeFalse()
+        ->and($removed->fresh()->trashed())->toBeTrue();
+});
+
 it('blocks restoring a page when a live page owns one of its old urls', function (): void {
     $language = Language::factory()->english()->createOne();
     $site = Site::factory()->withTranslations()->createOne(['language_id' => $language->getKey()]);
@@ -315,7 +334,8 @@ it('keeps standard cascade relation queries bounded while firing each member lif
             && (str_contains($query['query'], $grammar->wrap('page_urls.deleted_at') . ' is not null')
                 || str_contains($query['query'], $grammar->wrap('url') . ' in'))));
     expect($restored)->toEqualCanonicalizing($ids)
-        ->and(count($relationQueries))->toBe(4)
+        // Two for the addresses (one reads which repeats stay out), the rest for the words and their photos; never more with more pages.
+        ->and(count($relationQueries))->toBeLessThanOrEqual(5)
         // Aggregate revision capture and activity logging still run for each member.
         ->and(count($queries))->toBeLessThanOrEqual(20 + 30 * $size)
         ->and(Page::isBroken())->toBeFalse();

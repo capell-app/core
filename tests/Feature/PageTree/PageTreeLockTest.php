@@ -39,7 +39,7 @@ it('makes a second change wait for the first and then asks the person to try aga
             ->and(PageTreeLock::isHeld($this->second))->toBeFalse()
             ->and(fn () => PageTreeLock::run($this->second, static function () use (&$ran): void {
                 $ran = true;
-            }))->toThrow(PageTreeBusyException::class, 'this was not saved');
+            }))->toThrow(PageTreeBusyException::class, 'it was not saved');
     });
 
     expect($ran)->toBeFalse()
@@ -67,6 +67,13 @@ it('does not reword a fault that has nothing to do with waiting', function (): v
     expect(fn (): mixed => PageTreeLock::run($this->first, fn (): array => $this->first->select('select * from nowhere')))->toThrow(QueryException::class);
 });
 
+it('asks the person to try again when the database stops the change because a row changed since it was read', function (): void {
+    $stopped = new QueryException('mariadb', 'select', [], new PDOException("SQLSTATE[HY000]: General error: 1020 Record has changed since last read in table 'page_urls'"));
+
+    expect(fn (): mixed => PageTreeLock::run($this->first, static fn () => throw $stopped))->toThrow(PageTreeBusyException::class)
+        ->and($this->first->transactionLevel())->toBe(0);
+});
+
 it('takes its turn before it reads the tree, and only when a page gets a new place', function (): void {
     $lock = TableName::resolve('site_domain_claim_locks');
     $queries = static function (Closure $change): array {
@@ -90,12 +97,22 @@ it('takes its turn before it reads the tree, and only when a page gets a new pla
         ->and(array_filter($saving, static fn (string $query): bool => str_contains($query, $lock)))->toBe([]);
 });
 
-it('says somebody else is saving in words that fit a page and a section alike', function (string $locale, string $notSaved, string $pages): void {
+it('says that it was not saved in words that fit a page and a section alike, and blames nobody', function (string $locale, string $notSaved, string $pages, string $somebody): void {
     app()->setLocale($locale);
 
     expect((new PageTreeBusyException)->getMessage())->toContain($notSaved)
-        ->not->toContain($pages);
+        ->not->toContain($pages)
+        ->not->toContain($somebody);
 })->with([
-    'English' => ['en', 'this was not saved', 'pages'],
-    'German' => ['de', 'nicht gespeichert', 'Seiten'],
+    'English' => ['en', 'it was not saved', 'pages', 'omeone else'],
+    'German' => ['de', 'nicht gespeichert', 'Seiten', 'emand anderes'],
 ]);
+
+it('leaves a connection of the host alone when Capell does not know its database', function (): void {
+    $connection = new Connection(new PDO('sqlite::memory:'), config: ['driver' => 'sqlsrv']);
+    PageTreeLock::waitUntilFree($connection);
+    $connection->beginTransaction();
+    PageTreeLock::waitToBegin($connection);
+
+    expect($connection->transactionLevel())->toBe(1);
+});

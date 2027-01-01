@@ -4,31 +4,30 @@ declare(strict_types=1);
 
 use Capell\Core\Actions\GenerateThemeImageAction;
 use Capell\Core\Actions\InvalidateGeneratedThemeImageAction;
-use Capell\Core\Enums\CacheEnum;
+use Capell\Core\Events\FrontendSurrogateKeysInvalidated;
 use Capell\Core\Events\ThemeColorsUpdated;
+use Capell\Core\Models\Layout;
+use Capell\Core\Models\Site;
 use Capell\Core\Models\Theme;
 use Capell\Core\Support\CapellCoreHelper;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 
-it('flushes theme-related caches on save/delete/restore', function (): void {
-    $theme = Theme::factory()->createOne(['name' => 'Theme1']);
+it('answers again whether there is a default theme once a theme is saved, deleted or restored', function (): void {
+    $theme = Theme::factory()->createOne(['default' => false]);
 
-    Cache::driver('array')->forever(CacheEnum::HasFoundationTheme->value, true);
-    Cache::driver('array')->forever(CacheEnum::Site->value . '-default-fallback', true);
-    $modelRelKey = CacheEnum::RelationExists->value . '-' . Theme::class . '-' . $theme->id . '-assets';
-    Cache::driver('array')->forever($modelRelKey, true);
+    expect(CapellCoreHelper::hasFoundationTheme())->toBeFalse();
 
-    CapellCoreHelper::relationExists($theme, 'assets');
+    $theme->update(['default' => true]);
+    expect(CapellCoreHelper::hasFoundationTheme())->toBeTrue();
 
     $theme->delete();
+    expect(CapellCoreHelper::hasFoundationTheme())->toBeFalse();
 
-    $registryAfter = Cache::driver('array')->get('capell-core-cache-keys', []);
-
-    expect($registryAfter)->not()->toContain(CacheEnum::HasFoundationTheme->value);
+    $theme->restore();
+    expect(CapellCoreHelper::hasFoundationTheme())->toBeTrue();
 });
 
 it('dispatches ThemeColorsUpdated when a new theme is created with colors', function (): void {
@@ -297,3 +296,24 @@ function pixelHex(GdImage $image, int $xPosition, int $yPosition): string
 
     return sprintf('#%02x%02x%02x', $colors['red'], $colors['green'], $colors['blue']);
 }
+
+it('refreshes the stored pages of every site that shows a saved theme through its own choice or a layout', function (bool $sharedLayout): void {
+    $theme = Theme::factory()->createOne(['default' => false]);
+    $other = Theme::factory()->createOne(['default' => false]);
+    $bySite = Site::factory()->createOne(['theme_id' => $theme->getKey()]);
+    $byLayout = Site::factory()->createOne(['theme_id' => $other->getKey()]);
+    $neither = Site::factory()->createOne(['theme_id' => $other->getKey()]);
+    Layout::factory()->createOne(['theme_id' => $theme->getKey(), 'site_id' => $sharedLayout ? null : $byLayout->getKey()]);
+
+    Event::fake([FrontendSurrogateKeysInvalidated::class]);
+    $theme->update(['name' => 'New look']);
+
+    $refreshed = Event::dispatched(FrontendSurrogateKeysInvalidated::class)
+        ->flatMap(fn (array $arguments): array => $arguments[0]->surrogateKeys);
+
+    expect($refreshed)->toContain('site-' . $bySite->getKey(), 'site-' . $byLayout->getKey())
+        ->and($refreshed->contains('site-' . $neither->getKey()))->toBe($sharedLayout);
+})->with([
+    'a layout of one site' => [false],
+    'a layout every site can use' => [true],
+]);

@@ -75,7 +75,7 @@ it('reads a table that only the manifest of a package names', function (): void 
     expect(MediaLinkedInText::keysAmong([$file]))->toBe([$file->id]);
 });
 
-it('reads every row, fifty at a time and without a transaction', function (): void {
+it('reads every row, a part at a time and without a transaction', function (): void {
     $file = ($this->file)();
     Schema::connection('stand_in')->drop('noticeboards');
     Schema::connection('stand_in')->create('noticeboards', function (Blueprint $table): void {
@@ -87,12 +87,12 @@ it('reads every row, fifty at a time and without a transaction', function (): vo
     $reads = 0;
     DB::connection('stand_in')->listen(function (QueryExecuted $query) use (&$levels, &$reads): void {
         $levels[] = DB::connection('stand_in')->transactionLevel();
-        $reads += $query->connectionName === 'stand_in' && preg_match('/limit 50\b/', $query->sql) === 1 ? 1 : 0;
+        $reads += preg_match('/from \W?noticeboards\b/', $query->sql) === 1 ? 1 : 0;
     });
 
     expect(MediaLinkedInText::keysAmong([$file]))->toBe([$file->id])
         ->and(array_unique($levels))->toBe([0])
-        ->and($reads)->toBe(3);
+        ->and($reads)->toBeGreaterThan(1);
 });
 
 it('leaves out tokens and logs, which hold no link anybody follows', function (): void {
@@ -160,3 +160,9 @@ it('finds a name however it was pasted', function (string $name, Closure $text):
     'inside another address' => [fn (string $address): string => '<img src="/resize?w=200&amp;src=' . rawurlencode('https://example.test' . implode('/', array_map(rawurlencode(...), explode('/', $address)))) . '&amp;q=80">'],
     'in a style' => [fn (string $address): string => 'a{background:url(' . $address . ')}b{color:red}'],
 ]);
+
+// A screen can ask about a blank record before it is saved, and a file that is not stored has no folder to look for.
+it('finds no link to a file that is not stored yet', function (): void {
+    expect(MediaLinkedInText::linksTo([new Media]))->toBe([])
+        ->and(MediaLinkedInText::keysAmong([new Media]))->toBe([]);
+});

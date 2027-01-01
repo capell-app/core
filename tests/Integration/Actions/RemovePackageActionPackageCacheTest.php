@@ -10,6 +10,7 @@ use Capell\Core\Support\Manifest\CapellManifestData;
 use Capell\Core\Support\PackageRegistry\CapellPackageRegistry;
 use Capell\Core\Support\PackageRegistry\PackageCacheFreshness;
 use Capell\Core\Support\PackageRegistry\RunningPackageRemoval;
+use Capell\Core\Support\Process\PhpMemoryLimit;
 use Capell\Core\Support\Process\RuntimeBinaryResolver;
 use Capell\Core\Support\Runtime\RuntimeRolePackageManifest;
 use Capell\Core\Support\Runtime\RuntimeRoleProviderPolicy;
@@ -78,7 +79,7 @@ function removalArgv(): array
 /** @return list<string> */
 function freshPackageCacheArgv(): array
 {
-    return [...new RuntimeBinaryResolver()->php(), 'artisan', 'capell:package-cache', '--no-interaction'];
+    return [...new RuntimeBinaryResolver()->php(), ...PhpMemoryLimit::arguments(), 'artisan', 'capell:package-cache', '--no-interaction'];
 }
 
 it('answers visitors before, while and after a package is removed', function (): void {
@@ -171,8 +172,7 @@ it('reports a changed package list at once when the removal that changed it was 
     $this->get('/up')->assertOk();
 
     // What the operating system does with the lock of a process that is killed.
-    $handle = new ReflectionProperty($removal, 'handle')->getValue($removal);
-    fclose($handle);
+    unset($removal);
     $this->get('/up')->assertStatus(500);
 
     buildRemovalPackageCache([]);

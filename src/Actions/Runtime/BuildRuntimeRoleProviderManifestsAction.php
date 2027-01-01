@@ -35,12 +35,14 @@ final class BuildRuntimeRoleProviderManifestsAction
         $identity = new ComposerInstallIdentity($this->files, $this->application->basePath());
         $snapshot = $identity->snapshot();
 
+        $packageManifest = new PackageManifest(
+            $this->files,
+            $this->application->basePath(),
+            $sourcePackagesPath,
+        );
+
         if (! is_file($sourcePackagesPath) || ! $identity->matches($this->paths->sourceInstallIdentity())) {
-            new PackageManifest(
-                $this->files,
-                $this->application->basePath(),
-                $sourcePackagesPath,
-            )->build();
+            $packageManifest->build();
             if (function_exists('opcache_invalidate')) {
                 @opcache_invalidate($sourcePackagesPath, true);
             }
@@ -52,19 +54,24 @@ final class BuildRuntimeRoleProviderManifestsAction
         $bootstrapProviders = new ApplicationProviderList($this->application)->providers();
         $configuredProviders = $this->configuredProviders($bootstrapProviders);
 
+        $manifests = [];
+
+        // Compiling starts every provider, which can fail. Nothing is replaced until it has worked for every role.
+        foreach (RuntimeRole::deploymentRoles() as $role) {
+            $packages = $this->policy->filterLaravelPackages($sourcePackages, $role, $packageManifest->vendorPath);
+            $manifests[] = [$role, $packages, $this->compileServices($this->laravelProviderList($configuredProviders, $packages, $role))];
+        }
+
         $this->files->ensureDirectoryExists($this->paths->directory());
 
-        foreach (RuntimeRole::deploymentRoles() as $role) {
+        foreach ($manifests as [$role, $packages, $services]) {
             $this->files->ensureDirectoryExists(dirname($this->paths->packages($role)));
 
             // Earlier versions boot from this copy of the provider list, so a rollback must not find an old one.
             $this->files->delete(dirname($this->paths->packages($role)) . '/providers.php');
 
-            $packages = $this->filterPackages($sourcePackages, $role);
-            $allProviders = $this->laravelProviderList($configuredProviders, $packages, $role);
-
             $this->writePhpArray($this->paths->packages($role), $packages);
-            $this->writePhpArray($this->paths->services($role), $this->compileServices($allProviders));
+            $this->writePhpArray($this->paths->services($role), $services);
             if ($sourcePackages !== []) {
                 $identity->record($this->paths->installIdentity($role), $snapshot);
             }
@@ -78,33 +85,6 @@ final class BuildRuntimeRoleProviderManifestsAction
                 RuntimeRole::deploymentRoles(),
             ),
         ]);
-    }
-
-    /**
-     * @param  array<string, mixed>  $sourcePackages
-     * @return array<string, mixed>
-     */
-    private function filterPackages(array $sourcePackages, RuntimeRole $role): array
-    {
-        $packages = [];
-
-        foreach ($sourcePackages as $package => $configuration) {
-            if (! is_string($package)) {
-                continue;
-            }
-
-            if (! is_array($configuration)) {
-                continue;
-            }
-
-            $filtered = $this->policy->filterLaravelPackage($package, $configuration, $role);
-
-            if (is_array($filtered)) {
-                $packages[$package] = $filtered;
-            }
-        }
-
-        return $packages;
     }
 
     /**

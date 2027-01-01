@@ -127,7 +127,7 @@ it('brings the words of a staged copy to the live page, which stays at its own a
     $preview = BuildRollbackPreviewAction::run($page, $version);
 
     expect(array_column($preview->issues, 'code'))->toBe(['version_of_another_copy'])
-        ->and($preview->issues[0]->message)->toBe('This version was saved for a copy of the page in a workspace, so its words may never have been published. The web address, parent page and publication dates stay as they are now.')
+        ->and($preview->issues[0]->message)->toBe(__('capell::message.version_of_staged_copy'))->not->toContain('::')
         ->and(array_column($preview->fields, 'path'))->toEqualCanonicalizing(['attributes', 'translations', 'propertyValues'])
         // Nobody has reviewed these words, so a caller that does not ask first cannot put them on the page.
         ->and(fn (): mixed => ApplyRollbackAction::run($page, $version))->toThrow(RollbackBlocked::class)
@@ -174,7 +174,7 @@ it('restores a version of a staged copy inside its workspace, and leaves the liv
     setPropertyValue($copy, $teaser, 'Newer teaser', $page->translations()->sole());
     saveCopy($this->copies, $copy, 'Newer words', 'about-newer');
 
-    ApplyRollbackAction::run($copy->refresh(), $version);
+    ApplyRollbackAction::run($copy->refresh(), $version, restoreAddress: true);
 
     $workspacesOf = fn (string $model, string $owner): array => $model::query()->withoutGlobalScopes()->where($owner . '_type', $copy->getMorphClass())
         ->where($owner . '_id', $copy->getKey())->pluck('workspace_id')->unique()->map(fn (mixed $id): int => (int) $id)->values()->all();
@@ -198,7 +198,8 @@ it('brings the words of the live page back into a staged copy, which keeps its o
 
     $restored = $this->copies->stateOf($copy);
 
-    expect(array_column($preview->issues, 'message'))->toBe(['This version may be of the page itself or of another copy, so the web address, parent page and publication dates of this copy stay as they are now.'])
+    expect(array_column($preview->issues, 'code'))->toBe(['version_of_another_copy'])
+        ->and($preview->issues[0]->message)->toBe(__('capell::message.version_of_another_copy'))->not->toContain('::')
         ->and(array_column($restored['translations'], 'title'))->toBe(['About'])
         ->and(data_get($restored, 'translations.0.meta.slug'))->toBe('about-new')
         ->and($restored['pageUrls'])->toEqual($staged['pageUrls'])
@@ -270,13 +271,14 @@ it('says that a version may be of a staged copy when it does not say whose it is
     [$live, $staged] = [$this->copies->stateOf($page), $this->copies->stateOf($copy)];
     $preview = BuildRollbackPreviewAction::run($page, $version);
 
-    expect(array_column($preview->issues, 'code'))->toBe(['version_of_unknown_copy'])
-        ->and($preview->issues[0]->message)->toBe('It is not known whether this version was saved for the page itself or for a copy in a workspace, so its words may never have been published. If it was saved without terms or property values, the page keeps its own. Check the changes before you restore it.')
+    // The version hides the page for a year, so the dates of now stay.
+    expect(array_column($preview->issues, 'code'))->toBe(['version_of_unknown_copy', 'version_dates_stay'])
+        ->and($preview->issues[0]->message)->toBe(__('capell::message.version_of_unknown_copy'))->not->toContain('::')
         ->and(fn (): mixed => ApplyRollbackAction::run($page, $version))->toThrow(RollbackBlocked::class)
         ->and($this->copies->stateOf($page))->toEqual($live);
 
     // Most of these are of the page itself, so someone who was told gets all of it.
-    ApplyRollbackAction::run($page, $version, acceptPartial: true);
+    ApplyRollbackAction::run($page, $version, acceptPartial: true, restoreAddress: true);
 
     expect(wordsAndAddresses($this->copies->stateOf($page)))->toBe(wordsAndAddresses($staged))
         ->and($this->copies->stateOf($copy))->toEqual($staged);
@@ -300,7 +302,7 @@ it('takes nothing off the page that a version has nothing of when it does not sa
         ->and($restored['terms'])->toEqual($live['terms'])->toHaveCount(1)
         ->and($restored['propertyValues'])->toEqual($live['propertyValues'])->toHaveCount(1)
         ->and(array_column($restored['translations'], 'title'))->toBe(['New words'])
-        ->and(array_column($preview->fields, 'path'))->toEqualCanonicalizing(['translations', 'pageUrls']);
+        ->and(array_column($preview->fields, 'path'))->toEqualCanonicalizing(['translations']);
 });
 
 it('compares a version with the one before it of the same copy, and the first of a copy with the page', function (): void {
@@ -335,7 +337,7 @@ it('refuses to restore a staged copy where its workspace cannot be entered', fun
     $this->copies->canBeEntered = false;
     $preview = BuildRollbackPreviewAction::run($copy, $version);
 
-    expect(array_column($preview->blockingIssues(), 'message'))->toBe(['A version of this copy can only be restored by someone who can use its workspace.'])
+    expect(array_column($preview->blockingIssues(), 'code'))->toBe(['copy_out_of_reach'])
         ->and(fn (): mixed => ApplyRollbackAction::run($copy, $version, acceptPartial: true))->toThrow(RollbackBlocked::class);
 
     $this->copies->canBeEntered = true;
